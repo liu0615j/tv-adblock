@@ -51,6 +51,46 @@ public class TestMain {
         return out.toByteArray();
     }
 
+    private static void writeName(ByteArrayOutputStream out, String name) {
+        for (String label : name.split("\\.")) {
+            out.write(label.length());
+            for (char c : label.toCharArray()) out.write(c);
+        }
+        out.write(0);
+    }
+
+    private static byte[] buildDnsCnameResponse() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(0x12); out.write(0x34);
+        out.write(0x81); out.write(0x80);          // response, RD+RA
+        out.write(0); out.write(1);                // QDCOUNT
+        out.write(0); out.write(2);                // ANCOUNT
+        out.write(0); out.write(0);
+        out.write(0); out.write(0);
+        writeName(out, "www.example.com");
+        out.write(0); out.write(1);                // A
+        out.write(0); out.write(1);                // IN
+        // Answer 1: CNAME www.example.com -> tracker.example.net
+        out.write(0xC0); out.write(0x0C);
+        out.write(0); out.write(5);                // CNAME
+        out.write(0); out.write(1);
+        out.write(0); out.write(0); out.write(1); out.write(44); // TTL 300
+        ByteArrayOutputStream target = new ByteArrayOutputStream();
+        writeName(target, "tracker.example.net");
+        byte[] targetBytes = target.toByteArray();
+        out.write((targetBytes.length >> 8) & 0xFF);
+        out.write(targetBytes.length & 0xFF);
+        out.write(targetBytes, 0, targetBytes.length);
+        // Answer 2: A tracker.example.net -> 1.2.3.4
+        writeName(out, "tracker.example.net");
+        out.write(0); out.write(1);
+        out.write(0); out.write(1);
+        out.write(0); out.write(0); out.write(1); out.write(44);
+        out.write(0); out.write(4);
+        out.write(1); out.write(2); out.write(3); out.write(4);
+        return out.toByteArray();
+    }
+
     // ------------------------------------------------------------------
     // v3.0 helpers: synthetic ClientHello, client packet builder,
     // fake-TUN capture for FullTunnel integration tests.
@@ -268,6 +308,8 @@ public class TestMain {
         check("iqiyi dns pic std", Blocklist.isBlocked("dns.qiyipic.iqiyi.com", std), true);
         check("iqiyi msg std", Blocklist.isBlocked("msg.iqiyi.com", std), true);
         check("qiyiguo msg std", Blocklist.isBlocked("msg.video.ptqy.gitv.tv", std), true);
+        check("net-cross std", Blocklist.isBlocked("net-cross.ptqy.gitv.tv", std), true);
+        check("gstat std", Blocklist.isBlocked("gstat.ptmi.gitv.tv", std), true);
         check("mitvos adx std", Blocklist.isBlocked("adx.v.mitvos.com", std), true);
         check("miui tracking std", Blocklist.isBlocked("tracking.miui.com", std), true);
         check("smart unknown httpdns", Blocklist.isBlocked("httpdns.example.com", smart), true);
@@ -441,6 +483,33 @@ public class TestMain {
         check("full stream pass",
                 Blocklist.isBlocked("valipl.cp31.ott.cibntv.net", full), false);
         check("full random pass", Blocklist.isBlocked("www.example.com", full), false);
+        check("private dns google blocks",
+                Blocklist.isBlocked("dns.google", full), true);
+        check("private dns alidns blocks",
+                Blocklist.isBlocked("dns.alidns.com", full), true);
+        check("oceanengine blocks",
+                Blocklist.isBlocked("ad.oceanengine.com", full), true);
+        check("interstitial label blocks",
+                Blocklist.isBlocked("interstitial.example.com", full), true);
+        check("cname tracker target blocks",
+                Blocklist.isBlockedCnameTarget(
+                        "tracker.example.net", null, null), true);
+        check("cname cupid target blocks",
+                Blocklist.isBlockedCnameTarget(
+                        "x.cupid.iqiyi.com", null, null), true);
+        check("cname weak stat target passes",
+                Blocklist.isBlockedCnameTarget(
+                        "stat.example.net", null, null), false);
+        byte[] cnameResp = buildDnsCnameResponse();
+        java.util.List<DnsPacket.Answer> answers =
+                DnsPacket.parseAnswers(cnameResp, cnameResp.length);
+        checkEq("dns answers parsed", answers.size(), 2);
+        check("dns cname target parsed", answers.size() == 2
+                && "tracker.example.net".equals(answers.get(0).target), true);
+        check("dns a address parsed", answers.size() == 2
+                && answers.get(1).address != null
+                && answers.get(1).address.length == 4
+                && answers.get(1).address[0] == 1, true);
 
         // --- FirstFlight: TLS SNI, incl. fragmented first flight ---
         byte[] hello = buildClientHello("t7z.cupid.ptqy.gitv.tv", true);
@@ -459,7 +528,19 @@ public class TestMain {
                 java.nio.charset.Charset.forName("US-ASCII"));
         checkEq("443 not tls", ff3.feed(notTls, 0, notTls.length), FirstFlight.NO_HOST);
         FirstFlight ff4 = new FirstFlight(8443);
-        checkEq("other port no inspect", ff4.state(), FirstFlight.NO_HOST);
+        checkEq("8443 tls sni inspected",
+                ff4.feed(hello, 0, hello.length), FirstFlight.HOST);
+        checkEq("8443 sni value", ff4.host, "t7z.cupid.ptqy.gitv.tv");
+        FirstFlight ff5 = new FirstFlight(18080);
+        byte[] binary = new byte[]{0x01, 0x02, 0x03, 0x04};
+        checkEq("other port binary no host",
+                ff5.feed(binary, 0, binary.length), FirstFlight.NO_HOST);
+        FirstFlight ff6 = new FirstFlight(8080);
+        byte[] http8080 = "GET / HTTP/1.1\r\nHost: api.ad.xiaomi.com:8080\r\n\r\n"
+                .getBytes(java.nio.charset.Charset.forName("US-ASCII"));
+        checkEq("8080 http host inspected",
+                ff6.feed(http8080, 0, http8080.length), FirstFlight.HOST);
+        checkEq("8080 host value", ff6.host, "api.ad.xiaomi.com");
 
         // --- FirstFlight: HTTP Host ---
         FirstFlight fh = new FirstFlight(80);
@@ -535,8 +616,19 @@ public class TestMain {
                 "android.intent.action.MY_PACKAGE_REPLACED"), true);
         check("user unlocked", AutoStartPolicy.isBootAction(
                 "android.intent.action.USER_UNLOCKED"), true);
+        check("time set wake", AutoStartPolicy.isBootAction(
+                "android.intent.action.TIME_SET"), true);
+        check("user present wake", AutoStartPolicy.isBootAction(
+                "android.intent.action.USER_PRESENT"), true);
+        check("power connected wake", AutoStartPolicy.isBootAction(
+                "android.intent.action.ACTION_POWER_CONNECTED"), true);
+        check("dreaming stopped wake", AutoStartPolicy.isBootAction(
+                "android.intent.action.DREAMING_STOPPED"), true);
         check("random action", AutoStartPolicy.isBootAction(
-                "android.intent.action.TIME_SET"), false);
+                "android.intent.action.SEND"), false);
+        checkEq("retry delay 1", AutoStartPolicy.retryDelayMs(1), 30000L);
+        checkEq("retry delay 4", AutoStartPolicy.retryDelayMs(4), 900000L);
+        checkEq("retry exhausted", AutoStartPolicy.retryDelayMs(5), -1L);
         check("null action", AutoStartPolicy.isBootAction(null), false);
         check("auto: left on + switch on + permission",
                 AutoStartPolicy.shouldAutoStart(true, true, true, false), true);
@@ -559,6 +651,7 @@ public class TestMain {
                 + " mango=" + Blocklist.mangoCount()
                 + " bilibili=" + Blocklist.bilibiliCount()
                 + " sdk=" + Blocklist.sdkCount()
+                + " privateDns=" + Blocklist.privateDnsCount()
                 + " strongExtra=" + Blocklist.strongExtraCount());
         System.out.println("passed=" + passed + " failed=" + failed);
         if (failed > 0) System.exit(1);
@@ -588,6 +681,14 @@ public class TestMain {
                 new FullTunnel.HostDecider() {
                     @Override public boolean isBlocked(String host) {
                         return Blocklist.isBlocked(host, full);
+                    }
+                    @Override public String blockedHostForIp(byte[] addr) {
+                        return addr != null && addr.length == 4
+                                && (addr[0] & 0xFF) == 5
+                                && (addr[1] & 0xFF) == 6
+                                && (addr[2] & 0xFF) == 7
+                                && (addr[3] & 0xFF) == 8
+                                ? "learned-ad.example.com" : null;
                     }
                 },
                 new FullTunnel.Listener() {
@@ -800,6 +901,47 @@ public class TestMain {
                     return udpDropped.get() > droppedBefore;
                 }
             }, 3000), true);
+            // 8b) Blocked SNI on a non-standard port still reset.
+            final int p11 = 41011;
+            engine.handlePacket(clientTcp("1.2.3.4", p11, 8443, 11000, 0,
+                    IpPacket.TCP_SYN, null));
+            check("8443 synack", waitFor(new Condition() {
+                @Override public boolean ok() {
+                    return capture.findTcp(p11,
+                            IpPacket.TCP_SYN | IpPacket.TCP_ACK) != null;
+                }
+            }, 3000), true);
+            long isn11 = capture.findTcp(p11,
+                    IpPacket.TCP_SYN | IpPacket.TCP_ACK).seq;
+            engine.handlePacket(clientTcp("1.2.3.4", p11, 8443, 11001,
+                    isn11 + 1, IpPacket.TCP_PSH | IpPacket.TCP_ACK, adHello));
+            check("8443 blocked sni rst", waitFor(new Condition() {
+                @Override public boolean ok() {
+                    return capture.findTcp(p11, IpPacket.TCP_RST) != null;
+                }
+            }, 3000), true);
+
+            // 8c) DNS-over-TLS port reset on SYN.
+            final int p12 = 41012;
+            engine.handlePacket(clientTcp("8.8.8.8", p12, 853, 12000, 0,
+                    IpPacket.TCP_SYN, null));
+            check("dot rst", waitFor(new Condition() {
+                @Override public boolean ok() {
+                    return capture.findTcp(p12, IpPacket.TCP_RST) != null;
+                }
+            }, 3000), true);
+
+            // 8d) Known blocked-host address reset on SYN (no SNI).
+            final int p13 = 41013;
+            engine.handlePacket(clientTcp("5.6.7.8", p13, 443, 13000, 0,
+                    IpPacket.TCP_SYN, null));
+            check("learned ip rst", waitFor(new Condition() {
+                @Override public boolean ok() {
+                    return capture.findTcp(p13, IpPacket.TCP_RST) != null;
+                }
+            }, 3000), true);
+            check("learned ip event", hostEvents.contains(
+                    "learned-ad.example.com=true"), true);
         } finally {
             engine.stop();
         }
@@ -822,6 +964,9 @@ public class TestMain {
                 },
                 new FullTunnel.HostDecider() {
                     @Override public boolean isBlocked(String host) { return false; }
+                    @Override public String blockedHostForIp(byte[] addr) {
+                        return null;
+                    }
                 },
                 new FullTunnel.Listener() {
                     @Override public void onHost(String h, boolean b) {}
