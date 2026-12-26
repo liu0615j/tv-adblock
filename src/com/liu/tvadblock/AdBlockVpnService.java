@@ -23,8 +23,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -63,6 +66,12 @@ public class AdBlockVpnService extends VpnService {
     public static final String KEY_LEARNED_ALLOW = "learned_allow";
     public static final String KEY_SMART_DEFAULTED = "smart_defaulted";
     public static final String KEY_FULL_DEFAULTED = "full_defaulted";
+    /** Last auto-start attempt, shown on the main screen. */
+    public static final String KEY_LAST_AUTO_AT = "last_auto_at";
+    public static final String KEY_LAST_AUTO_ACTION = "last_auto_action";
+    public static final String KEY_LAST_AUTO_RESULT = "last_auto_result";
+    public static final String KEY_LAST_STARTED_AT = "last_started_at";
+    public static final String KEY_RETRY_ATTEMPT = "retry_attempt";
 
     private static final String[] UPSTREAMS = {
             "223.5.5.5", "114.114.114.114", "119.29.29.29", "8.8.8.8"
@@ -93,6 +102,17 @@ public class AdBlockVpnService extends VpnService {
     private static final Deque<QueryEntry> recentEntries = new ArrayDeque<>();
     private static volatile Set<String> learnedBlock = new HashSet<>();
     private static volatile Set<String> learnedAllow = new HashSet<>();
+
+    /**
+     * Address -> hosts it was resolved for (host -> expiry ms),
+     * learned from upstream DNS answers on this TV only. Lets a
+     * no-SNI connection be judged by address after the user has
+     * reported an ad from that host. An address shared with any
+     * allowed host is never blocked by address alone; SNI decides.
+     */
+    private static final Map<String, Map<String, Long>> ipHosts =
+            new HashMap<>();
+    private static final int MAX_IP_HOSTS = 2000;
 
     private ParcelFileDescriptor tun;
     private FileOutputStream tunOut;
@@ -129,6 +149,48 @@ public class AdBlockVpnService extends VpnService {
         recentEntries.addFirst(
                 new QueryEntry(domain, System.currentTimeMillis(), blocked));
         while (recentEntries.size() > 80) recentEntries.removeLast();
+    }
+
+    private static synchronized void rememberIpHost(byte[] addr,
+                                                    String host,
+                                                    long ttlSeconds) {
+        if (addr == null || host == null || host.isEmpty()) return;
+        long ttlMs = Math.min(Math.max(ttlSeconds, 60L), 3600L) * 1000L;
+        String ip = IpPacket.addrToString(addr);
+        Map<String, Long> hosts = ipHosts.get(ip);
+        if (hosts == null) {
+            if (ipHosts.size() >= MAX_IP_HOSTS) {
+                Iterator<String> it = ipHosts.keySet().iterator();
+                if (it.hasNext()) { it.next(); it.remove(); }
+            }
+            hosts = new HashMap<>();
+            ipHosts.put(ip, hosts);
+        }
+        hosts.put(Blocklist.normalize(host),
+                System.currentTimeMillis() + ttlMs);
+    }
+
+    /** See FullTunnel.HostDecider.blockedHostForIp. */
+    static synchronized String blockedHostForIp(byte[] addr) {
+        if (addr == null) return null;
+        Map<String, Long> hosts = ipHosts.get(IpPacket.addrToString(addr));
+        if (hosts == null || hosts.isEmpty()) return null;
+        long now = System.currentTimeMillis();
+        String blockedHost = null;
+        Iterator<Map.Entry<String, Long>> it = hosts.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Long> e = it.next();
+            if (e.getValue() < now) { it.remove(); continue; }
+            if (Blocklist.isBlocked(e.getKey(), Blocklist.MODE_FULL,
+                    learnedBlock, learnedAllow)) {
+                blockedHost = e.getKey();
+            } else {
+                // Shared with an allowed host: address alone must
+                // not block; SNI/Host inspection decides per flow.
+                return null;
+            }
+        }
+        return blockedHost;
     }
 
     // ------------------------------------------------------------------
@@ -234,8 +296,10 @@ public class AdBlockVpnService extends VpnService {
         }
 
         if (ACTION_STOP.equals(action)) {
-            prefs.edit().putBoolean(KEY_ENABLED, false).commit();
+            prefs.edit().putBoolean(KEY_ENABLED, false)
+                    .putInt(KEY_RETRY_ATTEMPT, 0).commit();
             lastError = "";
+            BootReceiver.cancelRetry(this);
             stopVpn();
             stopSelf();
             return START_NOT_STICKY;
@@ -279,6 +343,37 @@ public class AdBlockVpnService extends VpnService {
         return startVpn() ? START_STICKY : START_NOT_STICKY;
     }
 
+    /**
+     * Protection dropped or failed to start while the user had left
+     * it on: schedule a bounded self-check retry instead of staying
+     * down until someone opens the app. Manual stop and a revoked
+     * permission never come through here.
+     */
+    private void scheduleRecoveryRetry(String reason) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_ENABLED, false)
+                || !prefs.getBoolean(KEY_AUTO_START, true)) {
+            return;
+        }
+        int attempt = prefs.getInt(KEY_RETRY_ATTEMPT, 0) + 1;
+        if (AutoStartPolicy.retryDelayMs(attempt) < 0) {
+            prefs.edit()
+                    .putLong(KEY_LAST_AUTO_AT, System.currentTimeMillis())
+                    .putString(KEY_LAST_AUTO_ACTION, "掉线自检")
+                    .putString(KEY_LAST_AUTO_RESULT,
+                            reason + "，自动重试已用完，打开软件按开启")
+                    .apply();
+            return;
+        }
+        prefs.edit()
+                .putInt(KEY_RETRY_ATTEMPT, attempt)
+                .putLong(KEY_LAST_AUTO_AT, System.currentTimeMillis())
+                .putString(KEY_LAST_AUTO_ACTION, "掉线自检")
+                .putString(KEY_LAST_AUTO_RESULT, reason + "，稍后自动重试")
+                .apply();
+        BootReceiver.scheduleRetry(this, attempt);
+    }
+
     private boolean startVpn() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         totalCount.set(prefs.getLong(KEY_TOTAL, 0));
@@ -310,6 +405,7 @@ public class AdBlockVpnService extends VpnService {
                 stopForeground(true);
             } catch (Exception ignored) {
             }
+            scheduleRecoveryRetry("开启没成功");
             stopSelf();
             return false;
         }
@@ -334,6 +430,7 @@ public class AdBlockVpnService extends VpnService {
                     stopForeground(true);
                 } catch (Exception ignored) {
                 }
+                scheduleRecoveryRetry("开启没成功");
                 stopSelf();
                 return false;
             }
@@ -341,6 +438,16 @@ public class AdBlockVpnService extends VpnService {
 
         running = true;
         tunnelMode = currentMode;
+        BootReceiver.cancelRetry(this);
+        long nowMs = System.currentTimeMillis();
+        SharedPreferences.Editor success = prefs.edit()
+                .putInt(KEY_RETRY_ATTEMPT, 0)
+                .putLong(KEY_LAST_STARTED_AT, nowMs);
+        long lastAutoAt = prefs.getLong(KEY_LAST_AUTO_AT, 0);
+        if (lastAutoAt > 0 && nowMs - lastAutoAt < 20 * 60 * 1000L) {
+            success.putString(KEY_LAST_AUTO_RESULT, "启动成功，正在拦截");
+        }
+        success.apply();
         startForegroundCompat();
         readerThread = new Thread(new Runnable() {
             @Override public void run() { readLoop(gen); }
@@ -375,6 +482,9 @@ public class AdBlockVpnService extends VpnService {
                         return Blocklist.isBlocked(host, Blocklist.MODE_FULL,
                                 learnedBlock, learnedAllow);
                     }
+                    @Override public String blockedHostForIp(byte[] addr) {
+                        return AdBlockVpnService.blockedHostForIp(addr);
+                    }
                 },
                 new FullTunnel.Listener() {
                     @Override public void onHost(String host, boolean blocked) {
@@ -404,6 +514,7 @@ public class AdBlockVpnService extends VpnService {
                         stopTunnelInternal();
                         persistCounts();
                         try { stopForeground(true); } catch (Exception ignored) {}
+                        scheduleRecoveryRetry("拦截中断了");
                         stopSelf();
                     }
                 });
@@ -480,6 +591,13 @@ public class AdBlockVpnService extends VpnService {
     @Override
     public void onRevoke() {
         lastError = "连接被系统停掉了，按开启去广告可恢复";
+        BootReceiver.cancelRetry(this);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putLong(KEY_LAST_AUTO_AT, System.currentTimeMillis())
+                .putString(KEY_LAST_AUTO_ACTION, "系统停掉连接")
+                .putString(KEY_LAST_AUTO_RESULT,
+                        "连接许可被收回，打开软件按开启")
+                .apply();
         stopVpn();
         stopSelf();
         super.onRevoke();
@@ -537,6 +655,7 @@ public class AdBlockVpnService extends VpnService {
                 stopTunnelInternal();
                 persistCounts();
                 try { stopForeground(true); } catch (Exception ignored) {}
+                scheduleRecoveryRetry("连接中断了");
                 stopSelf();
             }
         }
@@ -636,6 +755,20 @@ public class AdBlockVpnService extends VpnService {
         if (q == null) return null;
         totalCount.incrementAndGet();
         String domain = Blocklist.normalize(q.name);
+        // HTTPS/SVCB records can carry encrypted SNI (ECH) and
+        // private-DNS hints that hide the real host from inspection.
+        // Answering NODATA makes apps fall back to plain A/AAAA,
+        // where the host stays visible. Standard mode leaves them.
+        if ((q.qtype == DnsPacket.TYPE_HTTPS
+                || q.qtype == DnsPacket.TYPE_SVCB)
+                && currentMode != Blocklist.MODE_STANDARD
+                && !Blocklist.isLearnedAllowed(
+                        domain, learnedBlock, learnedAllow)) {
+            recordQuery(domain, true);
+            blockedCount.incrementAndGet();
+            if (blockedCount.get() % 20 == 0) persistCounts();
+            return DnsPacket.buildBlockedResponse(dns, dns.length);
+        }
         boolean blocked = Blocklist.isBlocked(
                 domain, currentMode, learnedBlock, learnedAllow);
         recordQuery(domain, blocked);
@@ -644,7 +777,32 @@ public class AdBlockVpnService extends VpnService {
             if (blockedCount.get() % 20 == 0) persistCounts();
             return DnsPacket.buildBlockedResponse(dns, dns.length);
         }
-        return forwardUpstream(dns);
+        byte[] response = forwardUpstream(dns);
+        if (response == null) return null;
+        // CNAME cloaking: a first-party name aliasing to an ad host
+        // is blocked at the alias, before the app ever connects.
+        List<DnsPacket.Answer> answers =
+                DnsPacket.parseAnswers(response, response.length);
+        for (DnsPacket.Answer a : answers) {
+            if (a.type == DnsPacket.TYPE_CNAME && a.target != null
+                    && Blocklist.isBlockedCnameTarget(
+                            a.target, learnedBlock, learnedAllow)) {
+                String target = Blocklist.normalize(a.target);
+                recordQuery(target, true);
+                blockedCount.incrementAndGet();
+                if (blockedCount.get() % 20 == 0) persistCounts();
+                return DnsPacket.buildBlockedResponse(dns, dns.length);
+            }
+        }
+        for (DnsPacket.Answer a : answers) {
+            if (a.address != null) {
+                rememberIpHost(a.address, domain, a.ttlSeconds);
+                if (a.name != null) {
+                    rememberIpHost(a.address, a.name, a.ttlSeconds);
+                }
+            }
+        }
+        return response;
     }
 
     private byte[] forwardUpstream(byte[] dns) {

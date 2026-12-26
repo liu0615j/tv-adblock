@@ -30,11 +30,13 @@ import java.util.concurrent.Executors;
  * The VPN routes ALL traffic here. TCP connections are terminated
  * locally (this class speaks TCP to the app on the TV) and proxied
  * through real sockets to the destination, so the first flight can
- * be inspected: TLS SNI (443), HTTP Host (80) and DNS-over-TCP (53)
- * host names are matched against the blocklist and ad connections
- * are reset before any ad data flows — even when the app resolved
- * the address through HTTPDNS/DoH or a hard-coded IP. Known public
- * HTTPDNS/DoH endpoints are reset on TCP 80/443 to force apps back
+ * be inspected: TLS SNI and HTTP Host on any port (sniffed from
+ * the first bytes, so moving to 8443/8080 does not dodge it) and
+ * DNS-over-TCP (53) host names are matched against the blocklist
+ * and ad connections are reset before any ad data flows — even
+ * when the app resolved the address through HTTPDNS/DoH or a
+ * hard-coded IP. Known public HTTPDNS/DoH endpoints and
+ * DNS-over-TLS (853) are reset to force apps back
  * to system DNS. UDP is only forwarded for DNS (53, intercepted and
  * filtered) and NTP (123); everything else (QUIC, HCDN/P2P) is
  * dropped so apps fall back to TCP where they can be inspected.
@@ -66,6 +68,14 @@ public final class FullTunnel {
 
     public interface HostDecider {
         boolean isBlocked(String host);
+        /**
+         * Host this address is known to belong to when that host is
+         * blocked and no allowed host shares the address; null to
+         * let the connection proceed to SNI/Host inspection. Catches
+         * no-SNI connections to an address learned from DNS after
+         * the user reported an ad from that host.
+         */
+        String blockedHostForIp(byte[] addr);
     }
 
     public interface Listener {
@@ -173,12 +183,17 @@ public final class FullTunnel {
     private static final long TCP_IDLE_MS = 30 * 60 * 1000L;
     private static final long UDP_IDLE_MS = 120 * 1000L;
 
-    /** Public HTTPDNS/DoH endpoints reset on TCP 80/443. */
+    /** Public HTTPDNS/DoH endpoints reset on web ports (not 53,
+     *  where DNS-over-TCP is inspected and filtered instead). */
     private static final String[] HTTPDNS_IPS = {
             "119.29.29.29", "119.28.28.28",   // Tencent HTTPDNS
             "223.5.5.5", "223.6.6.6",         // Alibaba HTTPDNS/DoH
             "180.76.76.76",                   // Baidu HTTPDNS
             "114.114.114.114",                // 114 HTTPDNS
+            "8.8.8.8", "8.8.4.4",             // Google DoH
+            "1.1.1.1", "1.0.0.1",             // Cloudflare DoH
+            "9.9.9.9", "149.112.112.112",     // Quad9 DoH
+            "94.140.14.14", "94.140.15.15",   // AdGuard DoH
     };
 
     public static boolean isHttpDnsIp(byte[] addr) {
@@ -529,9 +544,23 @@ public final class FullTunnel {
             sendRstForSyn(h, s);
             return;
         }
-        if ((s.dstPort == 80 || s.dstPort == 443) && isHttpDnsIp(h.dst)) {
+        if (s.dstPort == 853) {
+            // DNS-over-TLS: private encrypted DNS bypasses the
+            // filter entirely; resetting it forces system DNS.
+            listener.onIpBlocked(IpPacket.addrToString(h.dst));
+            sendRstForSyn(h, s);
+            return;
+        }
+        if ((s.dstPort == 80 || s.dstPort == 443 || s.dstPort == 8080
+                || s.dstPort == 8443) && isHttpDnsIp(h.dst)) {
             // Force HTTPDNS/DoH clients back to system DNS.
             listener.onIpBlocked(IpPacket.addrToString(h.dst));
+            sendRstForSyn(h, s);
+            return;
+        }
+        String ipBlockedHost = decider.blockedHostForIp(h.dst);
+        if (ipBlockedHost != null) {
+            listener.onHost(ipBlockedHost, true);
             sendRstForSyn(h, s);
             return;
         }
@@ -559,7 +588,14 @@ public final class FullTunnel {
             c.inspectionDone = true;
             startConnect(c);
         } else {
-            c.inspectDeadlineMs = now + INSPECT_TIMEOUT_MS;
+            // Web/DNS ports get the full inspection window. Other
+            // ports are sniffed too, but a server-first protocol
+            // there must not wait long for a banner.
+            boolean webPort = s.dstPort == 80 || s.dstPort == 443
+                    || s.dstPort == 53 || s.dstPort == 8080
+                    || s.dstPort == 8443;
+            c.inspectDeadlineMs = now + (webPort
+                    ? INSPECT_TIMEOUT_MS : 600);
         }
     }
 

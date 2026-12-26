@@ -140,6 +140,8 @@ public final class Blocklist {
         "msg.iqiyi.com", "notice.iqiyi.com", "static-s.iqiyi.com",
         "ad.video.iqiyi.com", "msg.video.ptqy.gitv.tv",
         "msg2.video.ptqy.gitv.tv", "puma-api.ptqy.gitv.tv",
+        // Seen on tai's TV 2026-12-26 leaking past v3.3
+        "net-cross.ptqy.gitv.tv", "gstat.ptmi.gitv.tv",
         // HTTPDNS / DoH side channels: blocking these forces the app
         // back to system DNS, where the ad hosts above can be seen
         // and blocked instead of being resolved out of sight.
@@ -199,6 +201,20 @@ public final class Blocklist {
         "taboola.com", "unityads.unity3d.com", "applovin.com",
         "vungle.com", "chartboost.com", "inmobi.com", "flurry.com",
         "adjust.com", "appsflyer.com",
+        // More domestic ad platforms seen inside TV apps
+        "oceanengine.com", "alimama.com", "union.jd.com",
+        "kepler.jd.com", "g.163.com", "nex.163.com",
+    };
+
+    // Private encrypted DNS (DoH/DoT/HTTPDNS) endpoints. Blocking
+    // these forces apps back to the system resolver, where ad hosts
+    // can be seen and filtered instead of resolved out of sight.
+    private static final String[] PRIVATE_DNS = {
+        "dns.google", "cloudflare-dns.com", "dns.quad9.net",
+        "doh.opendns.com", "dns.adguard-dns.com", "dns.nextdns.io",
+        "doh.dns.sb", "dns.alidns.com", "doh.pub", "dot.pub",
+        "doh.360.cn", "dns.360.cn", "httpdns.360.cn",
+        "dns.twnic.tw", "doh.twnic.tw",
     };
 
     // ------------------------------------------------------------------
@@ -242,7 +258,7 @@ public final class Blocklist {
         Set<String> s = new HashSet<>();
         for (String[] group : new String[][]{
                 TV_SYSTEM, TENCENT_VIDEO, IQIYI, YOUKU, MANGO, BILIBILI,
-                AD_SDKS}) {
+                AD_SDKS, PRIVATE_DNS}) {
             for (String d : group) s.add(d);
         }
         return s;
@@ -265,6 +281,7 @@ public final class Blocklist {
     public static int mangoCount() { return MANGO.length; }
     public static int bilibiliCount() { return BILIBILI.length; }
     public static int sdkCount() { return AD_SDKS.length; }
+    public static int privateDnsCount() { return PRIVATE_DNS.length; }
     public static int strongExtraCount() { return STRONG_EXTRA.length; }
 
     /** Normalize: trim, lower-case, strip trailing dot(s). */
@@ -357,6 +374,11 @@ public final class Blocklist {
             case "adserver": case "adsdk": case "adapi": case "adx":
             case "adnet": case "adunion": case "advert":
             case "advertising": case "adtrack": case "adtracking":
+            case "adcdn": case "adimg": case "adimage": case "adcontent":
+            case "adpush": case "adstat": case "adlog": case "admonitor":
+            case "adreport": case "adcollect": case "adconfig":
+            case "openad": case "splashad": case "interstitial":
+            case "rewardad": case "nativead": case "bannerad":
             case "pangolin": case "ssp": case "dsp":
             case "sponsor": case "sponsored":
                 return 100;
@@ -473,5 +495,44 @@ public final class Blocklist {
             }
         }
         return false;
+    }
+
+    /** True when the user rescued this host with "视频打不开". */
+    public static boolean isLearnedAllowed(String domain,
+                                           Set<String> learnedBlock,
+                                           Set<String> learnedAllow) {
+        String d = normalize(domain);
+        int allowLen = learnedAllow == null
+                ? -1 : longestMatch(learnedAllow, d);
+        int blockLen = learnedBlock == null
+                ? -1 : longestMatch(learnedBlock, d);
+        return allowLen >= 0 && allowLen >= blockLen;
+    }
+
+    /**
+     * CNAME-cloaking check: a harmless-looking first-party host may
+     * alias straight to an ad/tracker host. Stricter than the full
+     * heuristic threshold — a weak stat/log label on a CDN alias
+     * must not break playback, so only listed hosts, learned hosts
+     * and strong ad signals (score >= 70) block here.
+     */
+    public static boolean isBlockedCnameTarget(String domain,
+                                               Set<String> learnedBlock,
+                                               Set<String> learnedAllow) {
+        String d = normalize(domain);
+        if (d.isEmpty() || !d.contains(".")) return false;
+        int learnedBlockLen = learnedBlock == null
+                ? -1 : longestMatch(learnedBlock, d);
+        int learnedAllowLen = learnedAllow == null
+                ? -1 : longestMatch(learnedAllow, d);
+        if (learnedAllowLen >= 0 && learnedAllowLen >= learnedBlockLen) {
+            return false;
+        }
+        if (learnedBlockLen >= 0) return true;
+        int whiteLen = longestMatch(WHITE_SET, d);
+        int blockLen = longestMatch(STRONG_SET, d);
+        if (blockLen >= 0 && blockLen >= whiteLen) return true;
+        int score = suspicionScore(d);
+        return score >= 70 && !heuristicProtected(d, score);
     }
 }

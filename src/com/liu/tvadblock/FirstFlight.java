@@ -8,8 +8,10 @@ import java.nio.charset.Charset;
  * learn which host it is really talking to, even when the app
  * resolved the address out of sight (HTTPDNS / DoH / hard-coded IP):
  *
- *  - port 443: TLS ClientHello SNI (server_name extension)
- *  - port 80:  HTTP Host header
+ *  - any port: TLS ClientHello SNI (server_name extension), sniffed
+ *    from the first bytes so ad SDKs cannot dodge inspection by
+ *    moving to 8443/8080 or another non-standard port
+ *  - any port: HTTP Host header, sniffed the same way
  *  - port 53:  DNS-over-TCP question name (2-byte length prefix)
  *
  * The first flight may arrive in several TCP segments, so the caller
@@ -42,9 +44,6 @@ public final class FirstFlight {
 
     public FirstFlight(int dstPort) {
         this.dstPort = dstPort;
-        if (dstPort != 443 && dstPort != 80 && dstPort != 53) {
-            state = NO_HOST;
-        }
     }
 
     public int state() { return state; }
@@ -57,9 +56,16 @@ public final class FirstFlight {
         buffer.write(data, off, len);
         byte[] b = buffer.toByteArray();
         try {
-            if (dstPort == 443) state = inspectTls(b);
-            else if (dstPort == 80) state = inspectHttp(b);
-            else state = inspectDnsTcp(b);
+            if (dstPort == 53) {
+                state = inspectDnsTcp(b);
+            } else if (b.length > 0 && (b[0] & 0xFF) == 0x16) {
+                state = inspectTls(b);
+            } else {
+                // HTTP on any port; inspectHttp itself rejects
+                // anything that is not an HTTP method prefix, so
+                // binary protocols decide NO_HOST on the first chunk.
+                state = inspectHttp(b);
+            }
         } catch (Exception e) {
             state = NO_HOST;
         }
@@ -76,11 +82,14 @@ public final class FirstFlight {
     // ------------------------------------------------------------------
     private int inspectTls(byte[] b) {
         if (b.length < 5) {
-            // First byte already tells us if this is a TLS handshake.
+            // First bytes already tell us if this is a TLS handshake:
+            // 0x16, then record version 0x03xx.
             if (b.length >= 1 && (b[0] & 0xFF) != 0x16) return NO_HOST;
+            if (b.length >= 2 && (b[1] & 0xFF) != 0x03) return NO_HOST;
             return NEED_MORE;
         }
         if ((b[0] & 0xFF) != 0x16) return NO_HOST;      // not handshake
+        if ((b[1] & 0xFF) != 0x03) return NO_HOST;      // not TLS version
         int recordLen = IpPacket.u16(b, 3);
         if (recordLen <= 0 || recordLen > 18 * 1024) return NO_HOST;
         if (b.length < 5 + recordLen) {

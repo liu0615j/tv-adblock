@@ -34,6 +34,7 @@ public class MainActivity extends Activity {
     private Button toggleButton;
     private Button modeButton;
     private Button autoButton;
+    private TextView autoStatusView;
     private Button learnButton;
     private Button rescueButton;
     private TextView learnedView;
@@ -122,8 +123,8 @@ public class MainActivity extends Activity {
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f));
 
         left.addView(text("电视去广告 强力版", 40, true, Color.BLACK));
-        left.addView(text("版本 v3.1 全拦强力 · 开机自动启动", 22, true, Color.rgb(0x15, 0x65, 0xC0)));
-        left.addView(text("直接拦广告连接，奇异果绕过查地址也拦\n用遥控器上下选，按 OK 确认",
+        left.addView(text("版本 v3.3 全拦强力 · 掉线自检恢复", 22, true, Color.rgb(0x15, 0x65, 0xC0)));
+        left.addView(text("直接拦广告连接，换端口、绕私有DNS也拦\n用遥控器上下选，按 OK 确认",
                 20, false, Color.DKGRAY));
 
         statusView = text("", 28, true, Color.BLACK);
@@ -154,6 +155,10 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(64));
         autoParams.topMargin = dp(12);
         left.addView(autoButton, autoParams);
+
+        autoStatusView = text("", 18, false, Color.DKGRAY);
+        autoStatusView.setPadding(0, dp(8), dp(24), 0);
+        left.addView(autoStatusView);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -189,7 +194,8 @@ public class MainActivity extends Activity {
         left.addView(learnedView);
 
         TextView modeExplain = text(
-                "全拦强力（默认）：直接拦广告连接，加速通道一律堵掉。"
+                "全拦强力（默认）：直接拦广告连接，换端口也查，"
+                        + "私有DNS绕过和加速通道一律堵掉。"
                         + "个别应用受影响就换智能拦截。\n"
                         + "刚才有广告：看到插播后回来按一下，下次拦住。\n"
                         + "视频打不开：正片黑屏时按一下，放行拦错的。",
@@ -367,6 +373,30 @@ public class MainActivity extends Activity {
         refresh();
     }
 
+    private String autoStatusText() {
+        SharedPreferences prefs =
+                getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE);
+        long at = prefs.getLong(AdBlockVpnService.KEY_LAST_AUTO_AT, 0);
+        if (at <= 0) {
+            return "上次自动启动：还没等到开机/唤醒信号";
+        }
+        String action = prefs.getString(
+                AdBlockVpnService.KEY_LAST_AUTO_ACTION, "系统信号");
+        String result = prefs.getString(
+                AdBlockVpnService.KEY_LAST_AUTO_RESULT, "");
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        cal.setTimeInMillis(at);
+        java.util.Calendar today = java.util.Calendar.getInstance();
+        boolean sameDay = cal.get(java.util.Calendar.YEAR)
+                        == today.get(java.util.Calendar.YEAR)
+                && cal.get(java.util.Calendar.DAY_OF_YEAR)
+                        == today.get(java.util.Calendar.DAY_OF_YEAR);
+        String when = new java.text.SimpleDateFormat(
+                sameDay ? "HH:mm" : "MM-dd HH:mm",
+                java.util.Locale.CHINA).format(new java.util.Date(at));
+        return "上次自动启动：" + when + " " + action + " · " + result;
+    }
+
     // ------------------------------------------------------------------
     // Refresh from real service state
     // ------------------------------------------------------------------
@@ -391,6 +421,7 @@ public class MainActivity extends Activity {
         modeButton.setText("模式：" + modeName + "（按 OK 换下一个）");
         autoButton.setText("开机自动启动：" + (autoStartOn() ? "开" : "关")
                 + "（按 OK 切换）");
+        autoStatusView.setText(autoStatusText());
         AdBlockVpnService.loadLearned(this);
         learnedView.setText("已学习拦截 " + AdBlockVpnService.learnedBlockCount()
                 + " 个 · 已学习放行 " + AdBlockVpnService.learnedAllowCount()
