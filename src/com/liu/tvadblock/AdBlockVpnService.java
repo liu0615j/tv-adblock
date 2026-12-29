@@ -472,6 +472,8 @@ public class AdBlockVpnService extends VpnService {
             mode = Blocklist.MODE_SMART;
             prefs.edit().putBoolean(KEY_SMART_DEFAULTED, true).apply();
         }
+        // v3.10: old 普通/标准 saved modes fall back to 全拦强力.
+        mode = Blocklist.normalizeMode(mode);
         loadLearned(this);
         currentMode = mode;
         prefs.edit().putInt(KEY_MODE, mode).putBoolean(KEY_ENABLED, true).commit();
@@ -1111,9 +1113,8 @@ public class AdBlockVpnService extends VpnService {
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
                 | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, piFlags);
-        String modeText = currentMode == Blocklist.MODE_FULL ? "全拦强力"
-                : currentMode == Blocklist.MODE_SMART ? "智能拦截"
-                : currentMode == Blocklist.MODE_STRONG ? "普通（会漏广告）" : "标准";
+        String modeText = currentMode == Blocklist.MODE_SMART
+                ? "智能拦截" : "全拦强力";
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, channelId)
                 : new Notification.Builder(this);

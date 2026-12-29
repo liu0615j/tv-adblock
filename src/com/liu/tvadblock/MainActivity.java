@@ -26,26 +26,61 @@ import android.widget.Toast;
 import java.util.List;
 
 /**
- * Remote-friendly single screen: big text, two big buttons, live
- * counters and the most recent blocked / queried domains so a photo
- * of this screen shows which app the ads came from.
+ * Remote-friendly two pages (v3.11): 主页 holds only the
+ * switches, 设置 holds setup, learning buttons, counters and
+ * the most recent blocked / queried domains so a photo of
+ * that page shows which app the ads came from. Consequential
+ * presses （关闭 / 换弱模式 / 关自动启动 / 清空学习） need a
+ * second press within 5 seconds （防误按）.
  */
 public class MainActivity extends Activity {
 
     private static final int REQ_VPN = 1001;
 
+    private View mainLayout;
+    private View settingsLayout;
+    private boolean inSettings;
     private TextView statusView;
+    private TextView mainStatsView;
     private TextView statsView;
     private TextView blockedListView;
     private TextView queryListView;
     private Button toggleButton;
     private Button modeButton;
     private Button autoButton;
+    private Button settingsButton;
+    private Button backButton;
     private TextView autoStatusView;
     private Button keepAliveButton;
     private Button learnButton;
     private Button rescueButton;
+    private Button clearButton;
     private TextView learnedView;
+    // 防误按 (v3.11): consequential actions need a second press
+    // within ARM_MS. First press only arms the button and says
+    // so; doing nothing (or pressing anything else / 返回)
+    // cancels, leaving protection exactly as it was.
+    private static final long ARM_MS = 5000;
+    private long armToggleUntil;
+    private long armModeUntil;
+    private long armAutoUntil;
+    private long armClearUntil;
+
+    private boolean armed(long until) {
+        return System.currentTimeMillis() < until;
+    }
+
+    private void disarmAll() {
+        armToggleUntil = 0;
+        armModeUntil = 0;
+        armAutoUntil = 0;
+        armClearUntil = 0;
+    }
+
+    private boolean anyArmed() {
+        return armed(armToggleUntil) || armed(armModeUntil)
+                || armed(armAutoUntil) || armed(armClearUntil);
+    }
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
         @Override public void run() {
@@ -66,8 +101,53 @@ public class MainActivity extends Activity {
                     .putInt(AdBlockVpnService.KEY_MODE, Blocklist.MODE_FULL).apply();
         }
         AdBlockVpnService.loadLearned(this);
-        setContentView(buildLayout());
-        toggleButton.requestFocus();
+        mainLayout = buildMainLayout();
+        settingsLayout = buildSettingsLayout();
+        setContentView(mainLayout);
+        // 防误按: when protection is on (the normal case) the
+        // remote starts on 设置, so a stray OK press opens
+        // settings instead of closing protection. Only when it
+        // is off does focus start on 开启去广告.
+        boolean enabled = prefs0.getBoolean(
+                AdBlockVpnService.KEY_ENABLED, false);
+        (enabled ? settingsButton : toggleButton).requestFocus();
+    }
+
+    private void showSettings() {
+        disarmAll();
+        inSettings = true;
+        setContentView(settingsLayout);
+        backButton.post(new Runnable() {
+            @Override public void run() { backButton.requestFocus(); }
+        });
+        refresh();
+    }
+
+    private void showMain() {
+        disarmAll();
+        inSettings = false;
+        setContentView(mainLayout);
+        settingsButton.post(new Runnable() {
+            @Override public void run() { settingsButton.requestFocus(); }
+        });
+        refresh();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (anyArmed()) {
+            // 返回 first cancels a pending 防误按 confirmation.
+            disarmAll();
+            Toast.makeText(this, "已取消，没有改动",
+                    Toast.LENGTH_SHORT).show();
+            refresh();
+            return;
+        }
+        if (inSettings) {
+            showMain();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -135,6 +215,18 @@ public class MainActivity extends Activity {
     }
 
     private void onSwitchAutoStart() {
+        // 防误按: turning auto-start OFF needs a second press;
+        // turning it back on is one press.
+        if (autoStartOn() && !armed(armAutoUntil)) {
+            disarmAll();
+            armAutoUntil = System.currentTimeMillis() + ARM_MS;
+            Toast.makeText(this,
+                    "防误按：再按一次才关开机自动启动，不按就保持开着",
+                    Toast.LENGTH_LONG).show();
+            refresh();
+            return;
+        }
+        disarmAll();
         boolean next = !autoStartOn();
         getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE)
                 .edit().putBoolean(AdBlockVpnService.KEY_AUTO_START, next).commit();
@@ -447,109 +539,145 @@ public class MainActivity extends Activity {
     }
 
     private int savedMode() {
-        return getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE)
-                .getInt(AdBlockVpnService.KEY_MODE, Blocklist.MODE_FULL);
+        return Blocklist.normalizeMode(
+                getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE)
+                        .getInt(AdBlockVpnService.KEY_MODE,
+                                Blocklist.MODE_FULL));
     }
 
-    private View buildLayout() {
+    /**
+     * 主页 (v3.11): only the switches. Everything else lives in
+     * 设置, so opening the app shows one short list and a stray
+     * remote press has little to hit.
+     */
+    private View buildMainLayout() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.setBackgroundColor(Color.WHITE);
         root.setPadding(dp(36), dp(14), dp(36), dp(14));
+        root.addView(new View(this), new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 0.5f));
 
-        // Left column: title, status, buttons, mode explanation.
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
-        root.addView(left, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        root.addView(content, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 2f));
+        root.addView(new View(this), new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 0.5f));
 
-        left.addView(text("电视去广告 强力版", 32, true, Color.BLACK));
-        left.addView(text("版本 v3.9 全拦强力 · 同步复活恢复", 20, true, Color.rgb(0x15, 0x65, 0xC0)));
+        content.addView(text("电视去广告 强力版", 34, true, Color.BLACK));
+        content.addView(text("版本 v3.11", 20, true,
+                Color.rgb(0x15, 0x65, 0xC0)));
 
-        statusView = text("", 26, true, Color.BLACK);
-        statusView.setPadding(0, dp(8), 0, dp(6));
-        left.addView(statusView);
+        statusView = text("", 27, true, Color.BLACK);
+        statusView.setPadding(0, dp(10), 0, dp(2));
+        content.addView(statusView);
+
+        mainStatsView = text("", 20, false, Color.DKGRAY);
+        mainStatsView.setPadding(0, 0, 0, dp(12));
+        content.addView(mainStatsView);
 
         toggleButton = bigButton("");
         toggleButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onToggle(); }
         });
-        left.addView(toggleButton);
+        content.addView(toggleButton);
 
         modeButton = bigButton("");
         modeButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onSwitchMode(); }
         });
-        LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
-        modeParams.topMargin = dp(8);
-        left.addView(modeButton, modeParams);
+        content.addView(modeButton, belowParams());
 
         autoButton = bigButton("");
-        autoButton.setTextSize(22);
         autoButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onSwitchAutoStart(); }
         });
-        LinearLayout.LayoutParams autoParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
-        autoParams.topMargin = dp(8);
-        left.addView(autoButton, autoParams);
+        content.addView(autoButton, belowParams());
 
-        autoStatusView = text("", 15, false, Color.DKGRAY);
-        autoStatusView.setPadding(0, dp(6), dp(24), 0);
-        left.addView(autoStatusView);
+        settingsButton = bigButton("设置");
+        settingsButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showSettings(); }
+        });
+        content.addView(settingsButton, belowParams());
+
+        TextView hint = text(
+                "防误按：关闭去广告、换成智能拦截、关开机自动启动，"
+                        + "都要按两次才生效；不按就保持原样。",
+                15, false, Color.GRAY);
+        hint.setPadding(0, dp(12), 0, 0);
+        content.addView(hint);
+
+        return root;
+    }
+
+    /**
+     * 设置 (v3.11): setup, learning buttons and the diagnostic
+     * lists moved off the main page. 返回主页 (or the remote's
+     * back key) goes back without changing anything.
+     */
+    private View buildSettingsLayout() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.HORIZONTAL);
+        root.setBackgroundColor(Color.WHITE);
+        root.setPadding(dp(36), dp(14), dp(36), dp(14));
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        root.addView(left, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1.1f));
+
+        left.addView(text("设置", 32, true, Color.BLACK));
+
+        backButton = bigButton("返回主页");
+        backButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showMain(); }
+        });
+        left.addView(backButton, belowParams());
 
         keepAliveButton = bigButton("开机自己启动设置（只需设置一次）");
-        keepAliveButton.setTextSize(22);
+        keepAliveButton.setTextSize(21);
         keepAliveButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { onKeepAliveSettings(); }
+            @Override public void onClick(View v) {
+                disarmAll();
+                onKeepAliveSettings();
+            }
         });
-        LinearLayout.LayoutParams keepParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
-        keepParams.topMargin = dp(8);
-        left.addView(keepAliveButton, keepParams);
+        left.addView(keepAliveButton, belowParams());
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
-        rowParams.topMargin = dp(8);
         learnButton = bigButton("刚才有广告");
-        learnButton.setTextSize(20);
         learnButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onLearn(); }
         });
+        left.addView(learnButton, belowParams());
+
         rescueButton = bigButton("视频打不开");
-        rescueButton.setTextSize(20);
         rescueButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onRescue(); }
         });
-        row.addView(learnButton, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(0, dp(48), 1f);
-        rp.leftMargin = dp(14);
-        row.addView(rescueButton, rp);
-        left.addView(row, rowParams);
+        left.addView(rescueButton, belowParams());
+
+        clearButton = bigButton("清空学习记录");
+        clearButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onClearLearned(); }
+        });
+        left.addView(clearButton, belowParams());
 
         learnedView = text("", 15, false, Color.DKGRAY);
-        learnedView.setPadding(0, dp(5), dp(24), 0);
-        learnedView.setFocusable(true);
-        learnedView.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                AdBlockVpnService.clearLearned(MainActivity.this);
-                Toast.makeText(MainActivity.this, "学习记录已清空", Toast.LENGTH_LONG).show();
-                refresh();
-            }
-        });
+        learnedView.setPadding(0, dp(8), dp(24), 0);
         left.addView(learnedView);
 
-        // Right column: counters and recent domains.
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
         right.setPadding(dp(28), 0, 0, 0);
         root.addView(right, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
-        statsView = text("", 24, true, Color.BLACK);
+        autoStatusView = text("", 15, false, Color.DKGRAY);
+        right.addView(autoStatusView);
+
+        statsView = text("", 21, true, Color.BLACK);
+        statsView.setPadding(0, dp(8), 0, 0);
         right.addView(statsView);
 
         right.addView(sectionTitle("最近拦下的广告地址："));
@@ -563,11 +691,18 @@ public class MainActivity extends Activity {
         TextView note = text(
                 "说明：和正片拼在同一条流里的插播靠拦连接也拦不住，"
                         + "这不是没开对。关掉开关后电视恢复正常上网。",
-                16, false, Color.GRAY);
-        note.setPadding(0, dp(14), 0, 0);
+                15, false, Color.GRAY);
+        note.setPadding(0, dp(12), 0, 0);
         right.addView(note);
 
         return root;
+    }
+
+    private LinearLayout.LayoutParams belowParams() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(54));
+        params.topMargin = dp(10);
+        return params;
     }
 
     private TextView text(String s, int sp, boolean bold, int color) {
@@ -581,14 +716,14 @@ public class MainActivity extends Activity {
     }
 
     private TextView sectionTitle(String s) {
-        TextView tv = text(s, 19, true, Color.BLACK);
-        tv.setPadding(0, dp(12), 0, dp(4));
+        TextView tv = text(s, 17, true, Color.BLACK);
+        tv.setPadding(0, dp(10), 0, dp(3));
         return tv;
     }
 
     private TextView monoText() {
         TextView tv = new TextView(this);
-        tv.setTextSize(16);
+        tv.setTextSize(15);
         tv.setTextColor(Color.rgb(0x33, 0x33, 0x33));
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setLineSpacing(0, 1.2f);
@@ -615,6 +750,18 @@ public class MainActivity extends Activity {
     // Actions
     // ------------------------------------------------------------------
     private void onToggle() {
+        // 防误按: closing protection needs a second press;
+        // opening it is one press.
+        if (AdBlockVpnService.running && !armed(armToggleUntil)) {
+            disarmAll();
+            armToggleUntil = System.currentTimeMillis() + ARM_MS;
+            Toast.makeText(this,
+                    "防误按：再按一次才关闭去广告，不按就保持拦截",
+                    Toast.LENGTH_LONG).show();
+            refresh();
+            return;
+        }
+        disarmAll();
         if (AdBlockVpnService.running) {
             SharedPreferences prefs = getSharedPreferences(
                     AdBlockVpnService.PREFS, MODE_PRIVATE);
@@ -673,11 +820,26 @@ public class MainActivity extends Activity {
     }
 
     private String modeNameOf(int m) {
-        return m == Blocklist.MODE_FULL ? "全拦强力"
-                : m == Blocklist.MODE_SMART ? "智能拦截"
-                : m == Blocklist.MODE_STRONG ? "普通（会漏广告）" : "标准";
+        return m == Blocklist.MODE_SMART ? "智能拦截" : "全拦强力";
+    }
+    private void onClearLearned() {
+        // 防误按: clearing learned records needs a second press.
+        if (!armed(armClearUntil)) {
+            disarmAll();
+            armClearUntil = System.currentTimeMillis() + ARM_MS;
+            Toast.makeText(this,
+                    "防误按：再按一次才清空学习记录，不按就保留",
+                    Toast.LENGTH_LONG).show();
+            refresh();
+            return;
+        }
+        disarmAll();
+        AdBlockVpnService.clearLearned(this);
+        Toast.makeText(this, "学习记录已清空", Toast.LENGTH_LONG).show();
+        refresh();
     }
     private void onLearn() {
+        disarmAll();
         java.util.List<String> added = AdBlockVpnService.learnFromRecentAd(this);
         Toast.makeText(this, added.isEmpty()
                 ? "没找到可疑的广告地址。先开着看一段广告，再回来按"
@@ -686,6 +848,7 @@ public class MainActivity extends Activity {
         refresh();
     }
     private void onRescue() {
+        disarmAll();
         java.util.List<String> added = AdBlockVpnService.rescueRecentBlocked(this);
         Toast.makeText(this, added.isEmpty()
                 ? "最近没有拦下的地址，不用放行"
@@ -694,11 +857,24 @@ public class MainActivity extends Activity {
         refresh();
     }
     private void onSwitchMode() {
-        int cur = AdBlockVpnService.running ? AdBlockVpnService.currentMode : savedMode();
-        int next = cur == Blocklist.MODE_FULL ? Blocklist.MODE_SMART
-                : cur == Blocklist.MODE_SMART ? Blocklist.MODE_STRONG
-                : cur == Blocklist.MODE_STRONG ? Blocklist.MODE_STANDARD
-                : Blocklist.MODE_FULL;
+        int cur = Blocklist.normalizeMode(AdBlockVpnService.running
+                ? AdBlockVpnService.currentMode : savedMode());
+        int next = cur == Blocklist.MODE_FULL
+                ? Blocklist.MODE_SMART : Blocklist.MODE_FULL;
+        // 防误按: switching to the weaker 智能拦截 (leaks ads)
+        // needs a second press; switching back to 全拦强力 is
+        // one press.
+        if (next == Blocklist.MODE_SMART && !armed(armModeUntil)) {
+            disarmAll();
+            armModeUntil = System.currentTimeMillis() + ARM_MS;
+            Toast.makeText(this,
+                    "防误按：再按一次才换成智能拦截（会漏广告），"
+                            + "不按就保持全拦强力",
+                    Toast.LENGTH_LONG).show();
+            refresh();
+            return;
+        }
+        disarmAll();
         SharedPreferences prefs =
                 getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE);
         prefs.edit().putInt(AdBlockVpnService.KEY_MODE, next).apply();
@@ -777,7 +953,8 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
     private void refresh() {
         boolean running = AdBlockVpnService.running;
-        int mode = running ? AdBlockVpnService.currentMode : savedMode();
+        int mode = Blocklist.normalizeMode(
+                running ? AdBlockVpnService.currentMode : savedMode());
         String modeName = modeNameOf(mode);
 
         if (running && !AdBlockVpnService.tunnelAlive()) {
@@ -803,14 +980,43 @@ public class MainActivity extends Activity {
             statusView.setTextColor(Color.BLACK);
             toggleButton.setText("开启去广告");
         }
-        modeButton.setText("模式：" + modeName + "（按 OK 换下一个）");
-        autoButton.setText("开机自动启动：" + (autoStartOn() ? "开" : "关")
-                + "（按 OK 切换）");
+        // 防误按 armed state wins over the normal labels until
+        // it expires or is cancelled, so the button itself says
+        // a second press is what would take effect.
+        int warn = Color.rgb(0xB0, 0x23, 0x18);
+        if (running && armed(armToggleUntil)) {
+            toggleButton.setText("再按一次才关闭去广告（不按保持拦截）");
+            toggleButton.setTextColor(warn);
+        } else {
+            toggleButton.setTextColor(Color.BLACK);
+        }
+        if (armed(armModeUntil)) {
+            modeButton.setText("再按一次换成智能拦截（会漏广告）");
+            modeButton.setTextColor(warn);
+        } else {
+            modeButton.setText("模式：" + modeName + "（按 OK 换）");
+            modeButton.setTextColor(Color.BLACK);
+        }
+        if (armed(armAutoUntil)) {
+            autoButton.setText("再按一次才关开机自动启动");
+            autoButton.setTextColor(warn);
+        } else {
+            autoButton.setText("开机自动启动："
+                    + (autoStartOn() ? "开" : "关") + "（按 OK 切换）");
+            autoButton.setTextColor(Color.BLACK);
+        }
+        if (armed(armClearUntil)) {
+            clearButton.setText("再按一次才清空学习记录");
+            clearButton.setTextColor(warn);
+        } else {
+            clearButton.setText("清空学习记录");
+            clearButton.setTextColor(Color.BLACK);
+        }
         autoStatusView.setText(autoStatusText());
         AdBlockVpnService.loadLearned(this);
         learnedView.setText("已学习拦截 " + AdBlockVpnService.learnedBlockCount()
                 + " 个 · 已学习放行 " + AdBlockVpnService.learnedAllowCount()
-                + " 个（点这里清空学习记录）");
+                + " 个");
 
         SharedPreferences prefs =
                 getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE);
@@ -823,9 +1029,10 @@ public class MainActivity extends Activity {
             stats += "\n已堵加速通道 " + AdBlockVpnService.udpDroppedCount.get() + " 个";
         }
         statsView.setText(stats);
+        mainStatsView.setText("已拦截 " + blocked + " 个");
 
-        blockedListView.setText(joinTop(AdBlockVpnService.recentBlockedList(), 5));
-        queryListView.setText(joinTop(AdBlockVpnService.recentQueriesList(), 5));
+        blockedListView.setText(joinTop(AdBlockVpnService.recentBlockedList(), 4));
+        queryListView.setText(joinTop(AdBlockVpnService.recentQueriesList(), 4));
     }
 
     private String joinTop(List<String> items, int max) {

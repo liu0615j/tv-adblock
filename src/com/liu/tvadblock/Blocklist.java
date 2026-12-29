@@ -46,6 +46,16 @@ public final class Blocklist {
      */
     public static final int MODE_FULL = 3;
 
+    /**
+     * v3.10: only 全拦强力 and 智能拦截 remain selectable. The old
+     * 普通（强力全面）and 标准 modes leaked ads and were easy to
+     * switch into by mistake, so a saved old mode (or any unknown
+     * value) falls back to 全拦强力 instead of staying weak.
+     */
+    public static int normalizeMode(int mode) {
+        return mode == MODE_SMART ? MODE_SMART : MODE_FULL;
+    }
+
     private Blocklist() {}
 
     // ------------------------------------------------------------------
