@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.liu.tvadblock"
-    android:versionCode="8"
-    android:versionName="3.3">
+    android:versionCode="14"
+    android:versionName="3.9">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
 
@@ -11,6 +11,20 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- Granted on install (API 33+): the watchdog alarm must fire
+         on time and count as an exact-alarm foreground-service
+         exemption, otherwise TVs defer it and block the restart
+         until the user opens the app. Not distributed via Play. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Sync revival (v3.9): arm the sync adapter that brings
+         protection back after a standby force-stop on TVs that
+         hide the notification-access page. Normal permissions,
+         granted on install; nothing is synced anywhere. -->
+    <uses-permission android:name="android.permission.READ_SYNC_SETTINGS" />
+    <uses-permission android:name="android.permission.WRITE_SYNC_SETTINGS" />
+    <uses-permission android:name="android.permission.AUTHENTICATE_ACCOUNTS" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -44,6 +58,78 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local ad blocking for TV" />
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="true" />
+        </service>
+
+        <service
+            android:name=".WatchdogJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Guardian (v3.7): bound by the system itself once the
+             user enables it once, so it is alive at boot/wake on
+             TVs that expose no autostart or always-on VPN page and
+             gate the watchdog ticks. Config listens only for
+             window-state changes with canRetrieveWindowContent=
+             false: it never reads screen content. -->
+        <service
+            android:name=".GuardianService"
+            android:exported="true"
+            android:label="电视去广告守卫"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/guardian_accessibility_service" />
+        </service>
+
+        <!-- Revival listener (v3.8): the main fix for standby
+             force-stop. Notification access survives a
+             force-stop and the system rebinds this listener by
+             itself after boot/standby-wake, so its connected
+             callback restores protection before the user opens
+             a video. It never reads notification content. -->
+        <service
+            android:name=".RevivalListenerService"
+            android:exported="true"
+            android:label="电视去广告开机复活"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Sync revival (v3.9): SyncManager binds this after a
+             settings write (the standby force-stop is one) and
+             every 15 minutes, even in a force-stopped app, so
+             protection restores itself with no settings page to
+             find. It syncs nothing. -->
+        <service
+            android:name=".RevivalSync$RevivalSyncService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.content.SyncAdapter" />
+            </intent-filter>
+            <meta-data
+                android:name="android.content.SyncAdapter"
+                android:resource="@xml/revival_sync" />
+        </service>
+
+        <!-- The dummy account the sync revival runs under. It
+             cannot sign in to anything. -->
+        <service
+            android:name=".RevivalSync$RevivalAccountService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accounts.AccountAuthenticator" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accounts.AccountAuthenticator"
+                android:resource="@xml/revival_account" />
         </service>
 
         <receiver
@@ -60,6 +146,8 @@
                 <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
                 <action android:name="android.intent.action.DREAMING_STOPPED" />
                 <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.LOCALE_CHANGED" />
             </intent-filter>
         </receiver>
     </application>

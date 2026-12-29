@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build tv-adblock v3.3 strong APK with the local JDK + Android SDK only.
+# Build tv-adblock v3.9 strong APK with the local JDK + Android SDK only.
 # Signing key lives outside this folder; its password is read from a
 # private file and never printed.
 set -euo pipefail
@@ -11,7 +11,7 @@ BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 KEYSTORE="${TVADBLOCK_KEYSTORE:-$HOME/.tvadblock-signing/tvadblock-release.jks}"
 PASS_FILE="${TVADBLOCK_KEYSTORE_PASS_FILE:-$HOME/.tvadblock-signing/keystore-password.txt}"
-OUT="${TVADBLOCK_OUT:-$HOME/workspace/your_files/tv-adblock-v3.3-strong.apk}"
+OUT="${TVADBLOCK_OUT:-$HOME/workspace/your_files/tv-adblock-v3.9-strong.apk}"
 export PATH="$JDK/bin:$PATH"
 
 rm -rf build/classes build/dex build/apk
@@ -29,7 +29,11 @@ echo "== compile =="
   src/com/liu/tvadblock/AdBlockVpnService.java \
   src/com/liu/tvadblock/MainActivity.java \
   src/com/liu/tvadblock/BootReceiver.java \
-  src/com/liu/tvadblock/AutoStartPolicy.java
+  src/com/liu/tvadblock/AutoStartPolicy.java \
+  src/com/liu/tvadblock/WatchdogJobService.java \
+  src/com/liu/tvadblock/GuardianService.java \
+  src/com/liu/tvadblock/RevivalListenerService.java \
+  src/com/liu/tvadblock/RevivalSync.java
 
 echo "== dex =="
 "$BT/d8" --release --lib "$ANDROID_JAR" --output build/dex \
@@ -40,7 +44,7 @@ echo "== package =="
 "$BT/aapt2" link -o build/apk/unsigned.apk \
   -I "$ANDROID_JAR" --manifest AndroidManifest.xml build/apk/res.zip \
   --min-sdk-version 21 --target-sdk-version 34 \
-  --version-code 8 --version-name 3.3
+  --version-code 14 --version-name 3.9
 cd build/dex && zip -q ../apk/unsigned.apk classes.dex && cd ../..
 
 echo "== align + sign =="
