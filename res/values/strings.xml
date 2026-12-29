@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="guardian_description">电视开机或唤醒时，自动恢复电视去广告的拦截，不用先打开软件。它不读取屏幕内容，也不记录你看的软件；手动关掉去广告后，它不会自己再开。</string>
+</resources>
