@@ -629,6 +629,14 @@ public class TestMain {
         checkEq("retry delay 1", AutoStartPolicy.retryDelayMs(1), 30000L);
         checkEq("retry delay 4", AutoStartPolicy.retryDelayMs(4), 900000L);
         checkEq("retry exhausted", AutoStartPolicy.retryDelayMs(5), -1L);
+        check("timezone changed", AutoStartPolicy.isBootAction(
+                "android.intent.action.TIMEZONE_CHANGED"), true);
+        check("locale changed", AutoStartPolicy.isBootAction(
+                "android.intent.action.LOCALE_CHANGED"), true);
+        checkEq("watchdog every minute",
+                AutoStartPolicy.WATCHDOG_INTERVAL_MS, 30000L);
+        checkEq("watchdog backup job 15m",
+                AutoStartPolicy.WATCHDOG_JOB_INTERVAL_MS, 900000L);
         check("null action", AutoStartPolicy.isBootAction(null), false);
         check("auto: left on + switch on + permission",
                 AutoStartPolicy.shouldAutoStart(true, true, true, false), true);
@@ -640,6 +648,224 @@ public class TestMain {
                 AutoStartPolicy.shouldAutoStart(true, true, false, false), false);
         check("auto: already running",
                 AutoStartPolicy.shouldAutoStart(true, true, true, true), false);
+
+        // Guardian (v3.7): throttle, action recognition, and the
+        // enabled-services list parsing used for 守卫：已开/未开.
+        check("guardian action connected",
+                AutoStartPolicy.isGuardianAction(
+                        AutoStartPolicy.GUARDIAN_ACTION_CONNECTED), true);
+        check("guardian action wake",
+                AutoStartPolicy.isGuardianAction(
+                        AutoStartPolicy.GUARDIAN_ACTION_WAKE), true);
+        check("guardian action event",
+                AutoStartPolicy.isGuardianAction(
+                        AutoStartPolicy.GUARDIAN_ACTION_EVENT), true);
+        check("guardian action boot is not guardian",
+                AutoStartPolicy.isGuardianAction(
+                        "android.intent.action.BOOT_COMPLETED"), false);
+        check("guardian action null",
+                AutoStartPolicy.isGuardianAction(null), false);
+        checkEq("guardian throttle 10s",
+                AutoStartPolicy.GUARDIAN_MIN_INTERVAL_MS, 10000L);
+        check("guardian: first check due",
+                AutoStartPolicy.guardianShouldCheck(5000, 0, false), true);
+        check("guardian: inside throttle window",
+                AutoStartPolicy.guardianShouldCheck(
+                        100000, 95000, false), false);
+        check("guardian: exactly at interval",
+                AutoStartPolicy.guardianShouldCheck(
+                        105000, 95000, false), true);
+        check("guardian: after interval",
+                AutoStartPolicy.guardianShouldCheck(
+                        200000, 95000, false), true);
+        check("guardian: running needs no check",
+                AutoStartPolicy.guardianShouldCheck(
+                        200000, 0, true), false);
+        check("guardian: running inside window",
+                AutoStartPolicy.guardianShouldCheck(
+                        100000, 95000, true), false);
+        check("guardian: clock went backwards counts as due",
+                AutoStartPolicy.guardianShouldCheck(
+                        1000, 95000, false), true);
+        String gp = "com.liu.tvadblock";
+        String gc = "com.liu.tvadblock.GuardianService";
+        check("guardian listed full form",
+                AutoStartPolicy.isGuardianListed(
+                        gp + "/" + gc, gp, gc), true);
+        check("guardian listed short form",
+                AutoStartPolicy.isGuardianListed(
+                        gp + "/.GuardianService", gp, gc), true);
+        check("guardian listed among others",
+                AutoStartPolicy.isGuardianListed(
+                        "com.example.a/com.example.a.Svc:" + gp
+                                + "/.GuardianService"
+                                + ":com.example.b/.Other",
+                        gp, gc), true);
+        check("guardian not listed",
+                AutoStartPolicy.isGuardianListed(
+                        "com.example.a/com.example.a.Svc", gp, gc),
+                false);
+        check("guardian other class same package not listed",
+                AutoStartPolicy.isGuardianListed(
+                        gp + "/.MainActivity", gp, gc), false);
+        check("guardian listed null setting",
+                AutoStartPolicy.isGuardianListed(null, gp, gc), false);
+        check("guardian listed empty setting",
+                AutoStartPolicy.isGuardianListed("", gp, gc), false);
+
+        // Revival listener (v3.8): action recognition, throttle,
+        // and the enabled_notification_listeners parsing used
+        // for 复活：已开/未开. The listener itself only calls
+        // ensureProtection, whose manual-stop gate is the
+        // shouldAutoStart / watchdogShouldRearm table below.
+        check("revival action connected",
+                AutoStartPolicy.isRevivalAction(
+                        AutoStartPolicy.REVIVAL_ACTION_CONNECTED), true);
+        check("revival action notification",
+                AutoStartPolicy.isRevivalAction(
+                        AutoStartPolicy.REVIVAL_ACTION_NOTIFICATION), true);
+        check("revival action guardian is not revival",
+                AutoStartPolicy.isRevivalAction(
+                        AutoStartPolicy.GUARDIAN_ACTION_CONNECTED), false);
+        check("revival action boot is not revival",
+                AutoStartPolicy.isRevivalAction(
+                        "android.intent.action.BOOT_COMPLETED"), false);
+        check("revival action null",
+                AutoStartPolicy.isRevivalAction(null), false);
+        // Sync revival (v3.9): the no-settings-page layer for
+        // TVs that hide the notification-access UI.
+        check("sync revival action recognised",
+                AutoStartPolicy.isSyncRevivalAction(
+                        AutoStartPolicy.REVIVAL_ACTION_SYNC), true);
+        check("sync revival is a revival action",
+                AutoStartPolicy.isRevivalAction(
+                        AutoStartPolicy.REVIVAL_ACTION_SYNC), true);
+        check("connected is not sync revival",
+                AutoStartPolicy.isSyncRevivalAction(
+                        AutoStartPolicy.REVIVAL_ACTION_CONNECTED),
+                false);
+        check("sync revival null",
+                AutoStartPolicy.isSyncRevivalAction(null), false);
+        checkEq("revival throttle 30s",
+                AutoStartPolicy.REVIVAL_MIN_INTERVAL_MS, 30000L);
+        check("revival: first cue due",
+                AutoStartPolicy.revivalShouldCheck(5000, 0, false), true);
+        check("revival: inside throttle window",
+                AutoStartPolicy.revivalShouldCheck(
+                        100000, 95000, false), false);
+        check("revival: exactly at interval",
+                AutoStartPolicy.revivalShouldCheck(
+                        125000, 95000, false), true);
+        check("revival: after interval",
+                AutoStartPolicy.revivalShouldCheck(
+                        200000, 95000, false), true);
+        check("revival: running needs no check",
+                AutoStartPolicy.revivalShouldCheck(
+                        200000, 0, true), false);
+        check("revival: clock went backwards counts as due",
+                AutoStartPolicy.revivalShouldCheck(
+                        1000, 95000, false), true);
+        String rp = "com.liu.tvadblock";
+        String rc = "com.liu.tvadblock.RevivalListenerService";
+        check("revival listed full form",
+                AutoStartPolicy.isRevivalListed(
+                        rp + "/" + rc, rp, rc), true);
+        check("revival listed short form",
+                AutoStartPolicy.isRevivalListed(
+                        rp + "/.RevivalListenerService", rp, rc), true);
+        check("revival listed among others",
+                AutoStartPolicy.isRevivalListed(
+                        "com.example.a/com.example.a.Svc:" + rp
+                                + "/.RevivalListenerService"
+                                + ":com.example.b/.Other",
+                        rp, rc), true);
+        check("revival not listed",
+                AutoStartPolicy.isRevivalListed(
+                        "com.example.a/com.example.a.Svc", rp, rc),
+                false);
+        check("revival guardian same package not listed as revival",
+                AutoStartPolicy.isRevivalListed(
+                        rp + "/.GuardianService", rp, rc), false);
+        check("revival listed null setting",
+                AutoStartPolicy.isRevivalListed(null, rp, rc), false);
+        check("revival listed empty setting",
+                AutoStartPolicy.isRevivalListed("", rp, rc), false);
+        check("component listed spaces tolerated",
+                AutoStartPolicy.isComponentListed(
+                        " com.example.a/.Svc : " + rp
+                                + "/.RevivalListenerService ",
+                        rp, rc), true);
+
+        // Watchdog chain decisions (v3.8): re-arm gate, periodic
+        // dedupe, and the chain job's unconditional next link
+        // (getAllPendingJobs includes the executing job, which
+        // used to end the chain after one run).
+        check("rearm: left on + switch on",
+                AutoStartPolicy.watchdogShouldRearm(true, true), true);
+        check("rearm: manually stopped",
+                AutoStartPolicy.watchdogShouldRearm(false, true), false);
+        check("rearm: switch off",
+                AutoStartPolicy.watchdogShouldRearm(true, false), false);
+        check("rearm: both off",
+                AutoStartPolicy.watchdogShouldRearm(false, false), false);
+        check("periodic job: schedule when absent",
+                AutoStartPolicy.periodicJobShouldSchedule(false), true);
+        check("periodic job: dedupe when pending",
+                AutoStartPolicy.periodicJobShouldSchedule(true), false);
+        check("chain job: schedule when absent",
+                AutoStartPolicy.chainJobShouldSchedule(false, false), true);
+        check("chain job: external caller dedupes",
+                AutoStartPolicy.chainJobShouldSchedule(false, true), false);
+        check("chain job: finishing job forces next link",
+                AutoStartPolicy.chainJobShouldSchedule(true, true), true);
+        check("chain job: forced even when absent",
+                AutoStartPolicy.chainJobShouldSchedule(true, false), true);
+
+        // Tunnel liveness (v3.8): the running flag alone must
+        // not count as intercepting.
+        check("tunnel alive: full mode all up",
+                AutoStartPolicy.tunnelLooksAlive(
+                        true, true, true, true, true), true);
+        check("tunnel alive: dns mode no engine needed",
+                AutoStartPolicy.tunnelLooksAlive(
+                        true, true, true, false, false), true);
+        check("tunnel zombie: flag only",
+                AutoStartPolicy.tunnelLooksAlive(
+                        true, false, false, true, false), false);
+        check("tunnel zombie: tun fd closed",
+                AutoStartPolicy.tunnelLooksAlive(
+                        true, false, true, true, true), false);
+        check("tunnel zombie: reader dead",
+                AutoStartPolicy.tunnelLooksAlive(
+                        true, true, false, true, true), false);
+        check("tunnel zombie: engine dead in full mode",
+                AutoStartPolicy.tunnelLooksAlive(
+                        true, true, true, true, false), false);
+        check("tunnel not running flag",
+                AutoStartPolicy.tunnelLooksAlive(
+                        false, true, true, true, true), false);
+
+        // Check-should-restore: manual stop / switch off never
+        // restores (revival and guardian included); a zombie
+        // tunnel does.
+        check("restore: down and left on",
+                AutoStartPolicy.checkShouldRestore(
+                        true, true, false, false), true);
+        check("restore: zombie tunnel",
+                AutoStartPolicy.checkShouldRestore(
+                        true, true, true, false), true);
+        check("restore: healthy tunnel left alone",
+                AutoStartPolicy.checkShouldRestore(
+                        true, true, true, true), false);
+        check("restore: manually stopped never",
+                AutoStartPolicy.checkShouldRestore(
+                        false, true, false, false), false);
+        check("restore: manually stopped zombie never",
+                AutoStartPolicy.checkShouldRestore(
+                        false, true, true, false), false);
+        check("restore: switch off never",
+                AutoStartPolicy.checkShouldRestore(
+                        true, false, false, false), false);
 
         System.out.println("standard=" + Blocklist.standardCount()
                 + " strong=" + Blocklist.strongCount()
