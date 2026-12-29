@@ -1,12 +1,19 @@
 package com.liu.tvadblock;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.net.VpnService;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
@@ -35,6 +42,7 @@ public class MainActivity extends Activity {
     private Button modeButton;
     private Button autoButton;
     private TextView autoStatusView;
+    private Button keepAliveButton;
     private Button learnButton;
     private Button rescueButton;
     private TextView learnedView;
@@ -82,8 +90,41 @@ public class MainActivity extends Activity {
         boolean enabled = prefs.getBoolean(AdBlockVpnService.KEY_ENABLED, false);
         boolean auto = prefs.getBoolean(AdBlockVpnService.KEY_AUTO_START, true);
         boolean hasPermission = VpnService.prepare(this) == null;
+        if (enabled && auto) {
+            // (Re)arm the watchdog whenever the user opens the
+            // app, so upgrading once is enough for it to keep
+            // protection up by itself from then on.
+            BootReceiver.scheduleWatchdog(this);
+            // Arm the sync revival (v3.9) the same way: opening
+            // the app once after upgrading is the whole setup,
+            // no settings page to find on TVs that hide it.
+            RevivalSync.ensure(this);
+            // Granted 开机复活 but the system has not bound the
+            // listener (seen after upgrades on some TVs): ask
+            // for a rebind so the next standby wake still works.
+            if (revivalEnabled() && !RevivalListenerService.connected
+                    && android.os.Build.VERSION.SDK_INT >= 24) {
+                try {
+                    android.service.notification
+                            .NotificationListenerService.requestRebind(
+                                    new android.content.ComponentName(
+                                            this,
+                                            RevivalListenerService.class));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        boolean alive = AdBlockVpnService.running
+                && AdBlockVpnService.tunnelAlive();
         if (AutoStartPolicy.shouldAutoStart(
-                enabled, auto, hasPermission, AdBlockVpnService.running)) {
+                enabled, auto, hasPermission, alive)) {
+            // Opening the app restored protection (v3.8): leave
+            // the same 上次自动启动 record + counter snapshot
+            // the automatic layers leave, so a photo of this
+            // screen shows this path instead of a stale record.
+            AdBlockVpnService.snapshotCounts(this);
+            BootReceiver.recordEvent(this, "打开软件",
+                    "发现没在拦截，已自动恢复");
             startVpnService();
         }
     }
@@ -101,8 +142,308 @@ public class MainActivity extends Activity {
                         ? "开机自动启动已开：关机再开，它自己开始拦截"
                         : "开机自动启动已关：每次要自己按开启",
                 Toast.LENGTH_LONG).show();
-        if (next) maybeAutoResume();
+        if (next) {
+            maybeAutoResume();
+        } else {
+            BootReceiver.cancelRetry(this);
+            BootReceiver.cancelWatchdog(this);
+        }
         refresh();
+    }
+
+    /**
+     * One-time setup for TVs that aggressively clean background
+     * apps. The watchdog handles the common case by itself; these
+     * system switches are the extra lock for stubborn TVs.
+     */
+    private void onKeepAliveSettings() {
+        String[] items = {
+                "① 同步复活（已自动备好，点这里看）",
+                "② 开启通知复活（有开关页的电视）",
+                "③ 开启守卫（辅助，也开一下）",
+                "④ 允许自启动",
+                "⑤ 设为系统常开",
+                "⑥ 允许后台运行（电池优化）",
+                "⑦ 打开应用设置（找自启动）"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("开机自己启动：按顺序设置一次")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        if (which == 0) showSyncRevivalStatus();
+                        else if (which == 1) openRevivalSettings();
+                        else if (which == 2) openGuardianSettings();
+                        else if (which == 3) openAutoStartSettings();
+                        else if (which == 4) openVpnSettings();
+                        else if (which == 5) openBatterySettings();
+                        else openAppSettings();
+                    }
+                })
+                .show();
+    }
+
+    /**
+     * 同步复活 (v3.9) needs no setup at all: opening the app
+     * arms it. This entry only reports whether it is armed, so
+     * the user is never sent hunting for a settings page the
+     * TV firmware hides (Xiaomi hides the notification-access
+     * page, which is why v3.8's ① appeared to do nothing).
+     */
+    private void showSyncRevivalStatus() {
+        boolean ready = RevivalSync.ensure(this);
+        Toast.makeText(this, ready
+                        ? "同步复活已备好：电视待机清理后，它会自己"
+                                + "恢复拦截，不用再开任何开关"
+                        : "同步复活还没备好：先确认去广告开着、"
+                                + "开机自动启动开着，再打开一次软件",
+                Toast.LENGTH_LONG).show();
+        refresh();
+    }
+
+    /**
+     * 通知复活 (v3.8) is an extra layer where the TV exposes
+     * the page: enable
+     * 「电视去广告开机复活」 once in the system's notification
+     * access settings. Notification access survives the standby
+     * force-stop that kills every other layer, and the system
+     * rebinds the listener itself at boot/wake to restore
+     * protection. It never reads notification content.
+     */
+    private void openRevivalSettings() {
+        if (revivalEnabled()) {
+            Toast.makeText(this,
+                    "开机复活已经开着了，电视开机它会自己恢复拦截",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this,
+                "找到「电视去广告开机复活」，打开它。它不读通知内容，"
+                        + "只负责开机恢复拦截",
+                Toast.LENGTH_LONG).show();
+        if (tryStart(new Intent(
+                Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))) {
+            return;
+        }
+        // Some TVs drop the generic action; try the settings
+        // apps' own notification-access pages by component name.
+        String[][] pages = {
+            {"com.android.settings",
+             "com.android.settings.Settings$NotificationAccessSettingsActivity"},
+            {"com.android.settings",
+             "com.android.settings.notification.NotificationAccessSettingsActivity"},
+            {"com.android.tv.settings",
+             "com.android.tv.settings.notification.NotificationAccessSettingsActivity"},
+        };
+        for (String[] page : pages) {
+            Intent intent = new Intent()
+                    .setComponent(new android.content.ComponentName(
+                            page[0], page[1]))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (tryStart(intent)) return;
+        }
+        Toast.makeText(this,
+                "这台电视没打开开机复活设置页。可以在电视设置里找"
+                        + "「通知使用权」，打开「电视去广告开机复活」；"
+                        + "找不到就拍照片发回来",
+                Toast.LENGTH_LONG).show();
+    }
+
+    /** Whether our revival listener is enabled in system
+     *  settings. Only our own service is ever looked for. */
+    private boolean revivalEnabled() {
+        try {
+            String enabled = Settings.Secure.getString(
+                    getContentResolver(),
+                    "enabled_notification_listeners");
+            return AutoStartPolicy.isRevivalListed(
+                    enabled, getPackageName(),
+                    RevivalListenerService.class.getName());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * The guardian (v3.7) is the one setup that works on TVs with
+     * no autostart page and no always-on VPN page: enable
+     * 「电视去广告守卫」 once in the system's accessibility
+     * settings and the system itself wakes it at boot/standby-wake
+     * to restore protection. It never reads screen content.
+     */
+    private void openGuardianSettings() {
+        if (guardianEnabled()) {
+            Toast.makeText(this,
+                    "守卫已经开着了，电视开机它会自己恢复拦截",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this,
+                "找到「电视去广告守卫」，打开它。它不读屏幕内容，"
+                        + "只负责开机恢复拦截",
+                Toast.LENGTH_LONG).show();
+        if (tryStart(new Intent(
+                Settings.ACTION_ACCESSIBILITY_SETTINGS))) {
+            return;
+        }
+        // Some TVs drop the generic action; try the settings apps'
+        // own accessibility pages by component name.
+        String[][] pages = {
+            {"com.android.settings",
+             "com.android.settings.Settings$AccessibilitySettingsActivity"},
+            {"com.android.settings",
+             "com.android.settings.accessibility.AccessibilitySettingsActivity"},
+            {"com.android.tv.settings",
+             "com.android.tv.settings.accessibility.AccessibilitySettingsActivity"},
+        };
+        for (String[] page : pages) {
+            Intent intent = new Intent()
+                    .setComponent(new android.content.ComponentName(
+                            page[0], page[1]))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (tryStart(intent)) return;
+        }
+        Toast.makeText(this,
+                "这台电视没打开守卫设置页。可以在电视设置里找"
+                        + "「无障碍」，打开「电视去广告守卫」",
+                Toast.LENGTH_LONG).show();
+    }
+
+    /** Whether our guardian service is enabled in system settings.
+     *  Only our own service is ever looked for. */
+    private boolean guardianEnabled() {
+        try {
+            android.view.accessibility.AccessibilityManager am =
+                    (android.view.accessibility.AccessibilityManager)
+                            getSystemService(ACCESSIBILITY_SERVICE);
+            if (am != null) {
+                for (AccessibilityServiceInfo info
+                        : am.getEnabledAccessibilityServiceList(
+                                AccessibilityServiceInfo
+                                        .FEEDBACK_ALL_MASK)) {
+                    if (info.getResolveInfo() != null
+                            && info.getResolveInfo().serviceInfo != null
+                            && getPackageName().equals(
+                                    info.getResolveInfo()
+                                            .serviceInfo.packageName)
+                            && GuardianService.class.getName().equals(
+                                    info.getResolveInfo()
+                                            .serviceInfo.name)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            String enabled = Settings.Secure.getString(
+                    getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            return AutoStartPolicy.isGuardianListed(
+                    enabled, getPackageName(),
+                    GuardianService.class.getName());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void openBatterySettings() {
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            PowerManager pm = (PowerManager)
+                    getSystemService(Context.POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(
+                    getPackageName())) {
+                Toast.makeText(this, "已经允许后台运行了，不用再设置",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            Intent intent = new Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:" + getPackageName()));
+            if (tryStart(intent)) return;
+            if (tryStart(new Intent(
+                    Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) {
+                return;
+            }
+        }
+        openAppSettings();
+    }
+
+    /** Vendor autostart-management pages (v3.6). MIUI gates
+     *  broadcast receivers behind this whitelist and many TVs do
+     *  not expose it in the settings UI at all, so jump straight
+     *  to the page by component name and fall through the list. */
+    private void openAutoStartSettings() {
+        Toast.makeText(this,
+                "找到「电视去广告」，把允许自启动打开",
+                Toast.LENGTH_LONG).show();
+        String[][] pages = {
+            {"com.miui.securitycenter",
+             "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+            {"com.miui.securitycenter",
+             "com.miui.permcenter.permissions.PermissionsEditorActivity"},
+            {"com.coloros.safecenter",
+             "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+            {"com.oppo.safe",
+             "com.oppo.safe.permission.startup.StartupAppListActivity"},
+            {"com.vivo.permissionmanager",
+             "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+            {"com.huawei.systemmanager",
+             "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+        };
+        for (String[] page : pages) {
+            Intent intent = new Intent()
+                    .setComponent(new android.content.ComponentName(
+                            page[0], page[1]))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (tryStart(intent)) return;
+        }
+        Toast.makeText(this,
+                "这台电视没有自启动管理页，软件会自己定时恢复",
+                Toast.LENGTH_LONG).show();
+    }
+
+    private void openVpnSettings() {
+        Toast.makeText(this,
+                "选「电视去广告」，打开常开；「阻止没有 VPN 的连接」不要开",
+                Toast.LENGTH_LONG).show();
+        if (tryStart(new Intent(Settings.ACTION_VPN_SETTINGS))) return;
+        // Some TVs drop the generic action; try the settings app's
+        // own VPN pages by component name before giving up.
+        String[][] pages = {
+            {"com.android.settings",
+             "com.android.settings.Settings$VpnSettingsActivity"},
+            {"com.android.settings",
+             "com.android.settings.vpn2.VpnSettings"},
+            {"com.android.tv.settings",
+             "com.android.tv.settings.connectivity.NetworkActivity"},
+        };
+        for (String[] page : pages) {
+            Intent intent = new Intent()
+                    .setComponent(new android.content.ComponentName(
+                            page[0], page[1]))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (tryStart(intent)) return;
+        }
+        Toast.makeText(this,
+                "这台电视没有系统常开页，软件会自己定时恢复",
+                Toast.LENGTH_LONG).show();
+    }
+
+    private void openAppSettings() {
+        Toast.makeText(this,
+                "在里面找「自启动」或「后台运行」，给电视去广告打开",
+                Toast.LENGTH_LONG).show();
+        tryStart(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:" + getPackageName())));
+    }
+
+    private boolean tryStart(Intent intent) {
+        try {
+            startActivity(intent);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private int savedMode() {
@@ -114,7 +455,7 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.setBackgroundColor(Color.WHITE);
-        root.setPadding(dp(40), dp(28), dp(40), dp(28));
+        root.setPadding(dp(36), dp(14), dp(36), dp(14));
 
         // Left column: title, status, buttons, mode explanation.
         LinearLayout left = new LinearLayout(this);
@@ -122,13 +463,11 @@ public class MainActivity extends Activity {
         root.addView(left, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f));
 
-        left.addView(text("电视去广告 强力版", 40, true, Color.BLACK));
-        left.addView(text("版本 v3.3 全拦强力 · 掉线自检恢复", 22, true, Color.rgb(0x15, 0x65, 0xC0)));
-        left.addView(text("直接拦广告连接，换端口、绕私有DNS也拦\n用遥控器上下选，按 OK 确认",
-                20, false, Color.DKGRAY));
+        left.addView(text("电视去广告 强力版", 32, true, Color.BLACK));
+        left.addView(text("版本 v3.9 全拦强力 · 同步复活恢复", 20, true, Color.rgb(0x15, 0x65, 0xC0)));
 
-        statusView = text("", 28, true, Color.BLACK);
-        statusView.setPadding(0, dp(18), 0, dp(10));
+        statusView = text("", 26, true, Color.BLACK);
+        statusView.setPadding(0, dp(8), 0, dp(6));
         left.addView(statusView);
 
         toggleButton = bigButton("");
@@ -142,47 +481,57 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { onSwitchMode(); }
         });
         LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(76));
-        modeParams.topMargin = dp(16);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        modeParams.topMargin = dp(8);
         left.addView(modeButton, modeParams);
 
         autoButton = bigButton("");
-        autoButton.setTextSize(24);
+        autoButton.setTextSize(22);
         autoButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onSwitchAutoStart(); }
         });
         LinearLayout.LayoutParams autoParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(64));
-        autoParams.topMargin = dp(12);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        autoParams.topMargin = dp(8);
         left.addView(autoButton, autoParams);
 
-        autoStatusView = text("", 18, false, Color.DKGRAY);
-        autoStatusView.setPadding(0, dp(8), dp(24), 0);
+        autoStatusView = text("", 15, false, Color.DKGRAY);
+        autoStatusView.setPadding(0, dp(6), dp(24), 0);
         left.addView(autoStatusView);
+
+        keepAliveButton = bigButton("开机自己启动设置（只需设置一次）");
+        keepAliveButton.setTextSize(22);
+        keepAliveButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onKeepAliveSettings(); }
+        });
+        LinearLayout.LayoutParams keepParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        keepParams.topMargin = dp(8);
+        left.addView(keepAliveButton, keepParams);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(72));
-        rowParams.topMargin = dp(14);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        rowParams.topMargin = dp(8);
         learnButton = bigButton("刚才有广告");
-        learnButton.setTextSize(22);
+        learnButton.setTextSize(20);
         learnButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onLearn(); }
         });
         rescueButton = bigButton("视频打不开");
-        rescueButton.setTextSize(22);
+        rescueButton.setTextSize(20);
         rescueButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { onRescue(); }
         });
-        row.addView(learnButton, new LinearLayout.LayoutParams(0, dp(72), 1f));
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(0, dp(72), 1f);
+        row.addView(learnButton, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(0, dp(48), 1f);
         rp.leftMargin = dp(14);
         row.addView(rescueButton, rp);
         left.addView(row, rowParams);
 
-        learnedView = text("", 18, false, Color.DKGRAY);
-        learnedView.setPadding(0, dp(10), dp(24), 0);
+        learnedView = text("", 15, false, Color.DKGRAY);
+        learnedView.setPadding(0, dp(5), dp(24), 0);
         learnedView.setFocusable(true);
         learnedView.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -193,23 +542,6 @@ public class MainActivity extends Activity {
         });
         left.addView(learnedView);
 
-        TextView modeExplain = text(
-                "全拦强力（默认）：直接拦广告连接，换端口也查，"
-                        + "私有DNS绕过和加速通道一律堵掉。"
-                        + "个别应用受影响就换智能拦截。\n"
-                        + "刚才有广告：看到插播后回来按一下，下次拦住。\n"
-                        + "视频打不开：正片黑屏时按一下，放行拦错的。",
-                18, false, Color.DKGRAY);
-        modeExplain.setPadding(0, dp(16), dp(24), 0);
-        left.addView(modeExplain);
-
-        TextView note = text(
-                "说明：和正片拼在同一条流里的插播，靠拦连接也拦不住，这不是没开对。"
-                        + "关掉开关后，电视恢复正常上网。",
-                17, false, Color.GRAY);
-        note.setPadding(0, dp(14), dp(24), 0);
-        left.addView(note);
-
         // Right column: counters and recent domains.
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
@@ -217,7 +549,7 @@ public class MainActivity extends Activity {
         root.addView(right, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
-        statsView = text("", 26, true, Color.BLACK);
+        statsView = text("", 24, true, Color.BLACK);
         right.addView(statsView);
 
         right.addView(sectionTitle("最近拦下的广告地址："));
@@ -227,6 +559,13 @@ public class MainActivity extends Activity {
         right.addView(sectionTitle("最近查询的地址（拍照发回来能看出是哪个 App）："));
         queryListView = monoText();
         right.addView(queryListView);
+
+        TextView note = text(
+                "说明：和正片拼在同一条流里的插播靠拦连接也拦不住，"
+                        + "这不是没开对。关掉开关后电视恢复正常上网。",
+                16, false, Color.GRAY);
+        note.setPadding(0, dp(14), 0, 0);
+        right.addView(note);
 
         return root;
     }
@@ -242,14 +581,14 @@ public class MainActivity extends Activity {
     }
 
     private TextView sectionTitle(String s) {
-        TextView tv = text(s, 20, true, Color.BLACK);
-        tv.setPadding(0, dp(20), 0, dp(6));
+        TextView tv = text(s, 19, true, Color.BLACK);
+        tv.setPadding(0, dp(12), 0, dp(4));
         return tv;
     }
 
     private TextView monoText() {
         TextView tv = new TextView(this);
-        tv.setTextSize(17);
+        tv.setTextSize(16);
         tv.setTextColor(Color.rgb(0x33, 0x33, 0x33));
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setLineSpacing(0, 1.2f);
@@ -259,12 +598,12 @@ public class MainActivity extends Activity {
     private Button bigButton(String s) {
         Button b = new Button(this);
         b.setText(s);
-        b.setTextSize(26);
+        b.setTextSize(24);
         b.setAllCaps(false);
         b.setFocusable(true);
         b.setGravity(Gravity.CENTER);
         b.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(84)));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(54)));
         return b;
     }
 
@@ -277,12 +616,21 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
     private void onToggle() {
         if (AdBlockVpnService.running) {
-            getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE)
-                    .edit().putBoolean(AdBlockVpnService.KEY_ENABLED, false).commit();
+            SharedPreferences prefs = getSharedPreferences(
+                    AdBlockVpnService.PREFS, MODE_PRIVATE);
+            boolean alwaysOn = prefs.getBoolean(
+                    AdBlockVpnService.KEY_ALWAYS_ON, false);
+            prefs.edit().putBoolean(AdBlockVpnService.KEY_ENABLED, false).commit();
+            BootReceiver.cancelRetry(this);
+            BootReceiver.cancelWatchdog(this);
             Intent stop = new Intent(this, AdBlockVpnService.class)
                     .setAction(AdBlockVpnService.ACTION_STOP);
             startService(stop);
-            Toast.makeText(this, "已关闭，电视恢复正常上网", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, alwaysOn
+                            ? "已关闭；设了系统常开的话电视还会自己打开，"
+                                    + "要到防清理设置里关掉常开"
+                            : "已关闭，电视恢复正常上网",
+                    Toast.LENGTH_LONG).show();
             handler.postDelayed(new Runnable() { @Override public void run() { refresh(); } }, 400);
             return;
         }
@@ -311,6 +659,8 @@ public class MainActivity extends Activity {
     private void startVpnService() {
         getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE)
                 .edit().putBoolean(AdBlockVpnService.KEY_ENABLED, true).commit();
+        BootReceiver.scheduleWatchdog(this);
+        if (autoStartOn()) RevivalSync.ensure(this);
         Intent start = new Intent(this, AdBlockVpnService.class)
                 .setAction(AdBlockVpnService.ACTION_START)
                 .putExtra(AdBlockVpnService.EXTRA_MODE, savedMode());
@@ -325,7 +675,7 @@ public class MainActivity extends Activity {
     private String modeNameOf(int m) {
         return m == Blocklist.MODE_FULL ? "全拦强力"
                 : m == Blocklist.MODE_SMART ? "智能拦截"
-                : m == Blocklist.MODE_STRONG ? "强力全面" : "标准";
+                : m == Blocklist.MODE_STRONG ? "普通（会漏广告）" : "标准";
     }
     private void onLearn() {
         java.util.List<String> added = AdBlockVpnService.learnFromRecentAd(this);
@@ -378,7 +728,12 @@ public class MainActivity extends Activity {
                 getSharedPreferences(AdBlockVpnService.PREFS, MODE_PRIVATE);
         long at = prefs.getLong(AdBlockVpnService.KEY_LAST_AUTO_AT, 0);
         if (at <= 0) {
-            return "上次自动启动：还没等到开机/唤醒信号";
+            return "上次自动启动：还没等到开机/唤醒信号"
+                    + " · 同步复活：" + (RevivalSync.isReady(this)
+                            ? "已备好" : "未备好")
+                    + " · 通知复活：" + (revivalEnabled() ? "已开" : "未开")
+                    + " · 守卫：" + (guardianEnabled() ? "已开" : "未开")
+                    + "\n同步复活打开软件就自动备好，不用找开关";
         }
         String action = prefs.getString(
                 AdBlockVpnService.KEY_LAST_AUTO_ACTION, "系统信号");
@@ -394,7 +749,27 @@ public class MainActivity extends Activity {
         String when = new java.text.SimpleDateFormat(
                 sameDay ? "HH:mm" : "MM-dd HH:mm",
                 java.util.Locale.CHINA).format(new java.util.Date(at));
-        return "上次自动启动：" + when + " " + action + " · " + result;
+        boolean exact = android.os.Build.VERSION.SDK_INT < 31
+                || ((android.app.AlarmManager) getSystemService(ALARM_SERVICE))
+                        .canScheduleExactAlarms();
+        boolean alwaysOn = prefs.getBoolean(
+                AdBlockVpnService.KEY_ALWAYS_ON, false);
+        long tickAt = prefs.getLong(
+                AdBlockVpnService.KEY_LAST_TICK_AT, 0);
+        String tick = "还没到";
+        if (tickAt > 0) {
+            tick = new java.text.SimpleDateFormat(
+                    "HH:mm", java.util.Locale.CHINA)
+                    .format(new java.util.Date(tickAt));
+        }
+        return "上次自动启动：" + when + " " + action + " · " + result
+                + "\n自检：" + (exact ? "精确" : "普通（可能被推迟）")
+                + " · 上次自检 " + tick
+                + " · 常开：" + (alwaysOn ? "已开" : "未开")
+                + " · 同步复活：" + (RevivalSync.isReady(this)
+                        ? "已备好" : "未备好")
+                + "\n通知复活：" + (revivalEnabled() ? "已开" : "未开")
+                + " · 守卫：" + (guardianEnabled() ? "已开" : "未开");
     }
 
     // ------------------------------------------------------------------
@@ -405,8 +780,18 @@ public class MainActivity extends Activity {
         int mode = running ? AdBlockVpnService.currentMode : savedMode();
         String modeName = modeNameOf(mode);
 
-        if (running) {
-            statusView.setText("状态：正在拦截（" + modeName + "）");
+        if (running && !AdBlockVpnService.tunnelAlive()) {
+            // Zombie flag over a dead tunnel: say so plainly;
+            // the watchdog/revival check rebuilds it.
+            statusView.setText("状态：拦截中断了，正在自己恢复");
+            statusView.setTextColor(Color.rgb(0xB0, 0x23, 0x18));
+            toggleButton.setText("关闭去广告");
+        } else if (running) {
+            boolean alwaysOn = getSharedPreferences(
+                    AdBlockVpnService.PREFS, MODE_PRIVATE)
+                    .getBoolean(AdBlockVpnService.KEY_ALWAYS_ON, false);
+            statusView.setText("状态：正在拦截（" + modeName + "）"
+                    + (alwaysOn ? " · 系统常开" : ""));
             statusView.setTextColor(Color.rgb(0x1B, 0x7A, 0x2E));
             toggleButton.setText("关闭去广告");
         } else if (!AdBlockVpnService.lastError.isEmpty()) {

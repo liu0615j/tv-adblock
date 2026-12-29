@@ -24,7 +24,7 @@ import java.util.Set;
  *    addresses the app learned on this TV from the user's
  *    "刚才有广告" / "视频打不开" feedback.
  *  - STANDARD: verified ad-delivery / ad-SDK / tracking hosts only.
- *  - STRONG ("强力全面"): STANDARD plus lower-confidence hosts and
+ *  - STRONG ("普通（会漏广告）", renamed v3.8 from 强力全面 so it cannot be confused with 全拦强力): STANDARD plus lower-confidence hosts and
  *    a lower heuristic threshold. Strong mode may make some players
  *    sit on a black screen counting down; the UI tells the user to
  *    fall back to SMART or STANDARD then.

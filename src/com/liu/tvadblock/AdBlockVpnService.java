@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Local VPN ad blocker with two tunnel shapes:
  *
- *  - DNS modes (智能拦截 / 强力全面 / 标准): only DNS traffic enters
+ *  - DNS modes (智能拦截 / 普通（会漏广告） / 标准): only DNS traffic enters
  *    the tunnel (routes are just the two virtual DNS addresses) and
  *    ad/tracking domains are sinkholed. Other traffic is untouched.
  *  - 全拦强力 (v3.0, default): all traffic enters the tunnel and is
@@ -53,6 +53,18 @@ public class AdBlockVpnService extends VpnService {
     public static final String ACTION_START = "com.liu.tvadblock.START";
     public static final String ACTION_STOP = "com.liu.tvadblock.STOP";
     public static final String ACTION_SET_MODE = "com.liu.tvadblock.SET_MODE";
+    /** Watchdog alarm delivered straight to the service (v3.6):
+     *  some TVs (MIUI) gate manifest broadcast receivers behind an
+     *  autostart whitelist, so a broadcast watchdog never fires;
+     *  an exact-alarm foreground-service PendingIntent is a
+     *  different delivery path. */
+    public static final String ACTION_WATCHDOG_TICK =
+            "com.liu.tvadblock.WATCHDOG_TICK";
+    /** Bounded self-check retry, also delivered straight to the
+     *  service (v3.7) for the same reason as the watchdog tick;
+     *  the attempt count is in BootReceiver.EXTRA_ATTEMPT. */
+    public static final String ACTION_RETRY_TICK =
+            "com.liu.tvadblock.RETRY_TICK";
     public static final String EXTRA_MODE = "mode";
 
     public static final String PREFS = "tvadblock";
@@ -72,6 +84,10 @@ public class AdBlockVpnService extends VpnService {
     public static final String KEY_LAST_AUTO_RESULT = "last_auto_result";
     public static final String KEY_LAST_STARTED_AT = "last_started_at";
     public static final String KEY_RETRY_ATTEMPT = "retry_attempt";
+    /** Last seen system always-on VPN state, shown on the main screen. */
+    public static final String KEY_ALWAYS_ON = "always_on";
+    /** Last watchdog tick that actually reached the app (v3.6). */
+    public static final String KEY_LAST_TICK_AT = "last_tick_at";
 
     private static final String[] UPSTREAMS = {
             "223.5.5.5", "114.114.114.114", "119.29.29.29", "8.8.8.8"
@@ -113,6 +129,10 @@ public class AdBlockVpnService extends VpnService {
     private static final Map<String, Map<String, Long>> ipHosts =
             new HashMap<>();
     private static final int MAX_IP_HOSTS = 2000;
+
+    /** Live service instance, for tunnelAlive() checks from the
+     *  revival/guardian/job layers (same process). */
+    private static volatile AdBlockVpnService instance;
 
     private ParcelFileDescriptor tun;
     private FileOutputStream tunOut;
@@ -284,15 +304,146 @@ public class AdBlockVpnService extends VpnService {
         persistLearned(ctx);
     }
 
+    /**
+     * Whether the tunnel behind the running flag is really up
+     * (v3.8). The flag alone can outlive the tunnel — reader
+     * thread dead, TUN fd closed, engine stopped — and every
+     * check that trusted it reported 正在拦截 while ads passed.
+     * Checks consult this and rebuild a zombie tunnel instead.
+     */
+    public static boolean tunnelAlive() {
+        AdBlockVpnService service = instance;
+        return service != null && service.tunnelAliveInternal();
+    }
+
+    private boolean tunnelAliveInternal() {
+        boolean tunFdValid = false;
+        try {
+            tunFdValid = tun != null
+                    && tun.getFileDescriptor() != null
+                    && tun.getFileDescriptor().valid();
+        } catch (Exception ignored) {
+        }
+        Thread reader = readerThread;
+        boolean engineExpected = tunnelMode == Blocklist.MODE_FULL;
+        FullTunnel eng = engine;
+        return AutoStartPolicy.tunnelLooksAlive(
+                running, tunFdValid,
+                reader != null && reader.isAlive(),
+                engineExpected,
+                eng != null && eng.isRunning());
+    }
+
+    /**
+     * Persist the live counters without ever rolling them back
+     * (v3.8). startVpn reloads counters from preferences, so a
+     * same-process restart (zombie rebuild, opening the app)
+     * would lose everything counted since the last periodic
+     * persist; a fresh process has zeroed counters and must not
+     * erase the saved totals. Taking the max covers both.
+     */
+    public static void snapshotCounts(android.content.Context ctx) {
+        SharedPreferences prefs = ctx.getSharedPreferences(
+                PREFS, android.content.Context.MODE_PRIVATE);
+        long total = Math.max(prefs.getLong(KEY_TOTAL, 0),
+                totalCount.get());
+        long blocked = Math.max(prefs.getLong(KEY_BLOCKED, 0),
+                blockedCount.get());
+        prefs.edit().putLong(KEY_TOTAL, total)
+                .putLong(KEY_BLOCKED, blocked).apply();
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        instance = this;
+        // Any service creation is a chance to re-arm the watchdog
+        // chain (v3.8); scheduleWatchdog itself checks the user
+        // has not turned protection/auto-start off.
+        BootReceiver.scheduleWatchdog(this);
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        instance = this;
         String action = intent != null ? intent.getAction() : ACTION_START;
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        boolean alwaysOn = Build.VERSION.SDK_INT >= 29 && isAlwaysOn();
         if (intent == null
-                && !prefs.getBoolean(KEY_ENABLED, false)) {
+                && !prefs.getBoolean(KEY_ENABLED, false)
+                && !alwaysOn) {
             // System restarted a service the user had turned off.
             stopSelf();
             return START_NOT_STICKY;
+        }
+        prefs.edit().putBoolean(KEY_ALWAYS_ON, alwaysOn).apply();
+
+        boolean isWatchdogTick = ACTION_WATCHDOG_TICK.equals(action);
+        boolean isRetryTick = ACTION_RETRY_TICK.equals(action);
+        if (isWatchdogTick || isRetryTick) {
+            String tickLabel = isRetryTick ? "自检重试" : "定时自检";
+            int attempt = intent != null
+                    ? intent.getIntExtra(BootReceiver.EXTRA_ATTEMPT, 1)
+                    : 1;
+            prefs.edit().putLong(KEY_LAST_TICK_AT,
+                    System.currentTimeMillis()).apply();
+            boolean wantOn = prefs.getBoolean(KEY_ENABLED, false)
+                    && prefs.getBoolean(KEY_AUTO_START, true);
+            if (!wantOn) {
+                // Alarm raced a manual stop. Satisfy the
+                // foreground-service contract, then go away;
+                // never turn protection back on by ourselves.
+                BootReceiver.cancelRetry(this);
+                BootReceiver.cancelWatchdog(this);
+                satisfyForegroundContract();
+                if (!running) stopSelf();
+                return START_NOT_STICKY;
+            }
+            // Tick arrival re-arms the next tick first (v3.8), so
+            // whatever happens below cannot end the chain.
+            BootReceiver.scheduleWatchdog(this);
+            if (running && tunnelAliveInternal()) {
+                updateNotification();
+                return START_STICKY;
+            }
+            if (running) {
+                // Zombie: flag says intercepting, tunnel is dead.
+                // Tear the remains down and fall through to a
+                // real rebuild instead of trusting the flag.
+                snapshotCounts(this);
+                stopTunnelInternal();
+            }
+            if (prepare(this) != null) {
+                // No VPN permission (revoked, or another VPN took
+                // over): establishing would fail. Record it, keep
+                // the watchdog checking in case permission returns,
+                // and do not leave a foreground service hanging.
+                prefs.edit()
+                        .putLong(KEY_LAST_AUTO_AT,
+                                System.currentTimeMillis())
+                        .putString(KEY_LAST_AUTO_ACTION, tickLabel)
+                        .putString(KEY_LAST_AUTO_RESULT,
+                                "没拿到连接许可，打开软件按开启")
+                        .apply();
+                satisfyForegroundContract();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            if (isRetryTick) {
+                // Arm the next bounded retry before starting, as
+                // ensureProtection did: a successful start cancels
+                // it (startVpn), a failed one replaces it with the
+                // recovery retry. Attempt counting is unchanged.
+                BootReceiver.scheduleRetry(this, attempt + 1);
+            }
+            // Not running: fall through to the normal start path,
+            // and leave a breadcrumb that the tick restored it.
+            prefs.edit()
+                    .putLong(KEY_LAST_AUTO_AT, System.currentTimeMillis())
+                    .putString(KEY_LAST_AUTO_ACTION, tickLabel)
+                    .putString(KEY_LAST_AUTO_RESULT,
+                            "发现没在拦截，已自动恢复")
+                    .apply();
         }
 
         if (ACTION_STOP.equals(action)) {
@@ -300,6 +451,7 @@ public class AdBlockVpnService extends VpnService {
                     .putInt(KEY_RETRY_ATTEMPT, 0).commit();
             lastError = "";
             BootReceiver.cancelRetry(this);
+            BootReceiver.cancelWatchdog(this);
             stopVpn();
             stopSelf();
             return START_NOT_STICKY;
@@ -324,7 +476,18 @@ public class AdBlockVpnService extends VpnService {
         currentMode = mode;
         prefs.edit().putInt(KEY_MODE, mode).putBoolean(KEY_ENABLED, true).commit();
 
+        if (running && !tunnelAliveInternal()) {
+            // Zombie tunnel (v3.8): rebuild for real instead of
+            // reporting 正在拦截 over a dead tunnel. This is the
+            // path the revival listener / guardian / boot
+            // receiver land on through ensureProtection.
+            snapshotCounts(this);
+            stopTunnelInternal();
+            return startVpn() ? START_STICKY : START_NOT_STICKY;
+        }
         if (running) {
+            // Service start re-arms the watchdog chain (v3.8).
+            BootReceiver.scheduleWatchdog(this);
             boolean shapeChange = (tunnelMode == Blocklist.MODE_FULL)
                     != (mode == Blocklist.MODE_FULL);
             if (shapeChange) {
@@ -361,8 +524,11 @@ public class AdBlockVpnService extends VpnService {
                     .putLong(KEY_LAST_AUTO_AT, System.currentTimeMillis())
                     .putString(KEY_LAST_AUTO_ACTION, "掉线自检")
                     .putString(KEY_LAST_AUTO_RESULT,
-                            reason + "，自动重试已用完，打开软件按开启")
+                            reason + "，定时自检会继续自动恢复")
                     .apply();
+            // Quick retries are done, but the every-minute watchdog
+            // keeps trying so the user never has to open the app.
+            BootReceiver.scheduleWatchdog(this);
             return;
         }
         prefs.edit()
@@ -372,10 +538,14 @@ public class AdBlockVpnService extends VpnService {
                 .putString(KEY_LAST_AUTO_RESULT, reason + "，稍后自动重试")
                 .apply();
         BootReceiver.scheduleRetry(this, attempt);
+        BootReceiver.scheduleWatchdog(this);
     }
 
     private boolean startVpn() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        // Snapshot first (max, never rolls back) so a
+        // same-process restart keeps the live counters (v3.8).
+        snapshotCounts(this);
         totalCount.set(prefs.getLong(KEY_TOTAL, 0));
         blockedCount.set(prefs.getLong(KEY_BLOCKED, 0));
         stopping = false;
@@ -436,9 +606,18 @@ public class AdBlockVpnService extends VpnService {
             }
         }
 
-        running = true;
         tunnelMode = currentMode;
+        // Start the reader before raising the running flag, so
+        // tunnelAlive() never sees running=true with a not-yet-
+        // started (or previous tunnel's dead) reader thread.
+        readerThread = new Thread(new Runnable() {
+            @Override public void run() { readLoop(gen); }
+        }, "tvadblock-tun");
+        readerThread.setDaemon(true);
+        readerThread.start();
+        running = true;
         BootReceiver.cancelRetry(this);
+        BootReceiver.scheduleWatchdog(this);
         long nowMs = System.currentTimeMillis();
         SharedPreferences.Editor success = prefs.edit()
                 .putInt(KEY_RETRY_ATTEMPT, 0)
@@ -449,11 +628,6 @@ public class AdBlockVpnService extends VpnService {
         }
         success.apply();
         startForegroundCompat();
-        readerThread = new Thread(new Runnable() {
-            @Override public void run() { readLoop(gen); }
-        }, "tvadblock-tun");
-        readerThread.setDaemon(true);
-        readerThread.start();
         return true;
     }
 
@@ -575,6 +749,7 @@ public class AdBlockVpnService extends VpnService {
             workers.shutdownNow();
             workers = null;
         }
+        readerThread = null;
         tunOut = null;
         if (tun != null) {
             try { tun.close(); } catch (IOException ignored) {}
@@ -590,13 +765,14 @@ public class AdBlockVpnService extends VpnService {
 
     @Override
     public void onRevoke() {
-        lastError = "连接被系统停掉了，按开启去广告可恢复";
+        lastError = "连接被系统停掉了，定时自检会试着自动恢复";
         BootReceiver.cancelRetry(this);
+        BootReceiver.scheduleWatchdog(this);
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putLong(KEY_LAST_AUTO_AT, System.currentTimeMillis())
                 .putString(KEY_LAST_AUTO_ACTION, "系统停掉连接")
                 .putString(KEY_LAST_AUTO_RESULT,
-                        "连接许可被收回，打开软件按开启")
+                        "连接许可被收回，定时自检会继续试")
                 .apply();
         stopVpn();
         stopSelf();
@@ -604,8 +780,33 @@ public class AdBlockVpnService extends VpnService {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // The user swiped the app away (or the TV cleared recents)
+        // while protection was left on: re-arm the self-check so a
+        // later cleanup is still noticed and restored.
+        SharedPreferences prefs = getSharedPreferences(
+                PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(KEY_ENABLED, false)
+                && prefs.getBoolean(KEY_AUTO_START, true)) {
+            BootReceiver.scheduleWatchdog(this);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public void onDestroy() {
+        if (instance == this) instance = null;
         stopVpn();
+        // If the system tore the service down while the user had
+        // left protection on, keep the watchdog armed so the next
+        // tick restores it. A manual stop clears KEY_ENABLED
+        // before stopSelf, so this never fights the user.
+        SharedPreferences prefs = getSharedPreferences(
+                PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(KEY_ENABLED, false)
+                && prefs.getBoolean(KEY_AUTO_START, true)) {
+            BootReceiver.scheduleWatchdog(this);
+        }
         super.onDestroy();
     }
 
@@ -881,6 +1082,17 @@ public class AdBlockVpnService extends VpnService {
         }
     }
 
+    /** A tick arrived via startForegroundService but there is
+     *  nothing to run: go foreground briefly so the system does
+     *  not kill the app for breaking the contract, then step down. */
+    private void satisfyForegroundContract() {
+        try {
+            startForegroundCompat();
+            stopForeground(true);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void updateNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null && running) nm.notify(1, buildNotification());
@@ -901,7 +1113,7 @@ public class AdBlockVpnService extends VpnService {
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, piFlags);
         String modeText = currentMode == Blocklist.MODE_FULL ? "全拦强力"
                 : currentMode == Blocklist.MODE_SMART ? "智能拦截"
-                : currentMode == Blocklist.MODE_STRONG ? "强力全面" : "标准";
+                : currentMode == Blocklist.MODE_STRONG ? "普通（会漏广告）" : "标准";
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, channelId)
                 : new Notification.Builder(this);
