@@ -284,6 +284,19 @@ public class TestMain {
         int strong = Blocklist.MODE_STRONG;
         int smart = Blocklist.MODE_SMART;
 
+        // v3.10: only 全拦强力 / 智能拦截 remain; old saved modes
+        // （普通/标准）and unknown values fall back to 全拦强力.
+        check("normalize full", Blocklist.normalizeMode(
+                Blocklist.MODE_FULL) == Blocklist.MODE_FULL, true);
+        check("normalize smart", Blocklist.normalizeMode(
+                smart) == smart, true);
+        check("normalize strong->full", Blocklist.normalizeMode(
+                strong) == Blocklist.MODE_FULL, true);
+        check("normalize std->full", Blocklist.normalizeMode(
+                std) == Blocklist.MODE_FULL, true);
+        check("normalize unknown->full", Blocklist.normalizeMode(
+                99) == Blocklist.MODE_FULL, true);
+
         // --- Verified ad hosts blocked in both modes ---
         check("cupid iqiyi std", Blocklist.isBlocked("t7z.cupid.iqiyi.com", std), true);
         check("cupid gitv std", Blocklist.isBlocked("t7z.cupid.ptqy.gitv.tv", std), true);
